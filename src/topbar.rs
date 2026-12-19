@@ -1,0 +1,1827 @@
+//! The top bar: Start glyph and active app on the left; stats, status icons
+//! and the clock on the right. One bar per screen.
+//!
+//! The whole bar is one surface, redrawn only when its text changes (once
+//! per stats tick, on the minute, or when the active app changes).
+
+use crate::config::{Color, Config};
+use crate::gfx::{self, Edge, Gfx, Glass, TextBlock};
+use crate::hdr;
+use crate::shell::appbar;
+use crate::win::{self, Monitor};
+use taffy::prelude::*;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+    ID2D1DeviceContext, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+};
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+pub const TIMER_HIDE: usize = 30;
+
+/// Cross-fade between two looks of the bar background.
+const BACKDROP_FADE_MS: i64 = 160;
+/// How far the bar reaches over the top of the window below (DIPs), to
+/// hide the 1–2 px borders and accent lines many windows draw there.
+const OVERLAP: f32 = 2.0;
+/// Rows of the window below that the bar samples.
+const SAMPLE_ROWS: i32 = 8;
+/// Tray icons are drawn at the small icon size (DIPs).
+pub const TRAY_ICON: f32 = 16.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    Start,
+    App,
+    Stats,
+    /// A tray icon: its index in `Content::tray`.
+    Tray(usize),
+    /// The arrow that opens the tray icons kept out of the bar.
+    TrayMore,
+    Sound,
+    Network,
+    Control,
+    Clock,
+}
+
+/// A tray icon as the bar draws it.
+pub struct TrayGlyph {
+    pub key: crate::tray::Key,
+    /// Side of `pixels` (premultiplied BGRA).
+    pub size: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// What the bar shows; built by the app from its current state.
+pub struct Content {
+    pub app: String,
+    /// (module name, text) in display order.
+    pub modules: Vec<(String, String)>,
+    pub clock: String,
+    pub network_glyph: char,
+    /// The sound icon: the volume's level, or muted.
+    pub sound_glyph: char,
+    pub lang: crate::format::Lang,
+    /// Tray icons, left to right (only on the bar that hosts them).
+    pub tray: Vec<TrayGlyph>,
+    /// Some icons are kept out of the bar: show the arrow that lists them.
+    pub tray_more: bool,
+}
+
+enum Piece {
+    Logo,
+    Text(TextBlock, Color),
+    /// An icon font's glyph, as wide as its ink, which starts this far
+    /// into its block.
+    Glyph(TextBlock, Color, f32),
+    /// The tray arrow: a visual of its own, which turns; as a glyph.
+    Arrow(TextBlock, f32),
+    Control,
+    Icon(ID2D1Bitmap1),
+}
+
+pub struct TopBar {
+    pub hwnd: HWND,
+    pub monitor: Monitor,
+    scale: f32,
+    reserved: bool,
+    registered: bool,
+    height_px: i32,
+    _target: DesktopWindowTarget,
+    _glass: Glass,
+    stage: ContainerVisual,
+    content: SpriteVisual,
+    surface: CompositionDrawingSurface,
+    width: f32,
+    height: f32,
+    zones: Vec<(Zone, D2D_RECT_F)>,
+    /// Where the last piece (or its capsule) ends, in DIPs: what the
+    /// volume indicator lines up with.
+    right_edge: f32,
+    /// The hover highlight's shape for each zone above: around what is
+    /// drawn, where a zone also covers room kept for wider text.
+    pills: Vec<D2D_RECT_F>,
+    /// Cache the tray arrow with its color and width. Rotate it upwards
+    /// while the hidden icons grid is open.
+    arrow: Option<(SpriteVisual, Color, f32)>,
+    tray_open: bool,
+    hover: Option<Zone>,
+    tracking: bool,
+    font: String,
+    icon_font: String,
+    font_size: f32,
+    text: Color,
+    /// Matching the window below: the last color applied, if any.
+    adaptive: bool,
+    /// Two layers showing the top row of the window below, stretched
+    /// down over the bar; they swap with a cross-fade when it changes.
+    backdrops: [SpriteVisual; 2],
+    front: usize,
+    /// Fingerprint of the row last shown (None: plain glass).
+    shown_row: Option<u64>,
+    theme_text: Color,
+    overlap_px: i32,
+    /// The dominant color GDI last read below the bar, before any HDR
+    /// conversion; None over the desktop.
+    raw_background: Option<Color>,
+    /// Tray icon bitmaps, kept while their pixels stay the same.
+    tray_bitmaps: std::collections::HashMap<crate::tray::Key, (u64, ID2D1Bitmap1)>,
+    /// The tray icons drawn last, in `Zone::Tray` order.
+    tray_keys: Vec<crate::tray::Key>,
+    /// How the bar looks (`topbar.style`).
+    style: BarStyle,
+    /// The hover highlight: a visual that glides and fades between zones.
+    hover_visual: SpriteVisual,
+    hover_brush: CompositionColorBrush,
+    hover_clip: CompositionRoundedRectangleGeometry,
+    hover_shown: bool,
+    /// Where the pointer is across the bar (DIPs): which of a zone's
+    /// pieces it is over (each stat lights up alone).
+    hover_x: f32,
+    /// Draw capsules beneath the content over windows and fade them out
+    /// over the desktop.
+    capsule_surface: CompositionDrawingSurface,
+    capsules: SpriteVisual,
+    /// A window reaches up against the bar.
+    over_window: bool,
+    highlight: f32,
+    /// The capsules' edge light (nine-grid source: bitmap, side, inset in
+    /// pixels), made on first use.
+    capsule_light: Option<CapsuleLight>,
+}
+
+/// How a capsule is drawn (`--bar-preview` compares them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapsuleStyle {
+    /// A flat veil of the text's color and the dock's faint edge light.
+    Veil,
+    /// A raised lens: a soft shadow, a body lighter at the top, a sheen
+    /// in its upper half and a bevel rim lit from above.
+    Lens,
+    /// Only the sheen and the rim, over real frosted glass beneath.
+    Rim,
+    /// A faint wash over the app's own colour, with only reflected light
+    /// at the edges. A separate stroke made the groups look like buttons.
+    Frost,
+}
+
+/// The capsule's edge light, a nine-grid source: bitmap, side and inset
+/// in pixels.
+pub type CapsuleLight = (ID2D1Bitmap1, f32, f32);
+
+impl CapsuleStyle {
+    /// Keep the preview and live bar on the same nine-grid, including
+    /// the much softer reflections of the default glass style.
+    pub(crate) fn light(
+        self, gfx: &Gfx, radius: f32, scale: f32, highlight: f32,
+    ) -> Result<Option<CapsuleLight>> {
+        let strength = match self {
+            Self::Frost => 0.15,
+            Self::Veil => 0.8,
+            Self::Lens | Self::Rim => return Ok(None),
+        };
+        let (px, side, inset) =
+            crate::refraction::edge_light(radius * scale, scale, highlight * strength);
+        Ok(Some((gfx.bitmap_bgra(&px, side, side)?, side as f32, inset as f32)))
+    }
+}
+
+/// Paints one capsule into `r` (DIPs). `dark_bar`: the bar under it is
+/// dark (its text light).
+pub fn paint_capsule(
+    ctx: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    style: CapsuleStyle,
+    dark_bar: bool,
+    light: Option<&CapsuleLight>,
+    scale: f32,
+) -> Result<()> {
+    let radius = (r.bottom - r.top) / 2.0;
+    if matches!(style, CapsuleStyle::Veil | CapsuleStyle::Frost) {
+        let frost = style == CapsuleStyle::Frost;
+        let veil = match (dark_bar, frost) {
+            (true, true) => Color::rgba(255, 255, 255, 6),
+            (false, true) => Color::rgba(0, 0, 0, 9),
+            (true, false) => Color::rgba(255, 255, 255, 22),
+            (false, false) => Color::rgba(0, 0, 0, 14),
+        };
+        gfx::fill_rounded(ctx, r, radius, veil)?;
+        if let Some((bitmap, side, inset)) = light {
+            draw_nine(ctx, bitmap, *side, *inset, r, scale);
+        }
+        if !dark_bar && !frost {
+            let edge = inset_rect(r, 0.5);
+            gfx::stroke_rounded(ctx, edge, radius - 0.5, 1.0, Color::rgba(0, 0, 0, 18))?;
+        }
+        return Ok(());
+    }
+    let white = |a: f32| Color::rgba(255, 255, 255, (a * 255.0).round() as u8);
+    let black = |a: f32| Color::rgba(0, 0, 0, (a * 255.0).round() as u8);
+    if style == CapsuleStyle::Lens {
+        // A soft shadow, a little lower: the capsule sits above the bar.
+        for (grow, dy, a) in [(2.0, 1.5, 0.08), (1.0, 1.0, 0.10), (0.4, 0.6, 0.12)] {
+            let s = D2D_RECT_F {
+                left: r.left - grow,
+                top: r.top - grow + dy,
+                right: r.right + grow,
+                bottom: r.bottom + grow + dy,
+            };
+            gfx::fill_rounded(ctx, s, radius + grow, black(a))?;
+        }
+        let (top, bottom) = if dark_bar {
+            (white(0.16), white(0.05))
+        } else {
+            (white(0.75), Color::rgba(232, 232, 236, 255))
+        };
+        fill_vertical(ctx, r, radius, &[(0.0, top), (1.0, bottom)])?;
+    }
+    // A sheen in the upper half: light gathered by the curved top.
+    let sheen = D2D_RECT_F {
+        left: r.left + 1.5,
+        top: r.top + 1.0,
+        right: r.right - 1.5,
+        bottom: r.top + (r.bottom - r.top) * 0.55,
+    };
+    let sheen_a = if dark_bar { 0.10 } else { 0.55 };
+    fill_vertical(
+        ctx,
+        sheen,
+        radius - 1.5,
+        &[(0.0, white(sheen_a)), (1.0, white(0.0))],
+    )?;
+    // The bevel: bright along the top, faint down the sides, a little
+    // light back at the bottom.
+    let rim: &[(f32, Color)] = if dark_bar {
+        &[
+            (0.0, white(0.50)),
+            (0.30, white(0.12)),
+            (0.70, white(0.05)),
+            (1.0, white(0.18)),
+        ]
+    } else {
+        &[
+            (0.0, white(1.0)),
+            (0.45, black(0.06)),
+            (1.0, black(0.16)),
+        ]
+    };
+    stroke_vertical(ctx, inset_rect(r, 0.5), radius - 0.5, 1.0, rim)
+}
+
+fn inset_rect(r: D2D_RECT_F, by: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.left + by,
+        top: r.top + by,
+        right: r.right - by,
+        bottom: r.bottom - by,
+    }
+}
+
+fn vertical_brush(
+    ctx: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    stops: &[(f32, Color)],
+) -> Result<ID2D1LinearGradientBrush> {
+    let stops: Vec<D2D1_GRADIENT_STOP> = stops
+        .iter()
+        .map(|&(position, c)| D2D1_GRADIENT_STOP {
+            position,
+            color: gfx::d2d_color(c),
+        })
+        .collect();
+    unsafe {
+        let target: &ID2D1RenderTarget = ctx;
+        let collection =
+            target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+        ctx.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: windows_numerics::Vector2 {
+                    X: r.left,
+                    Y: r.top,
+                },
+                endPoint: windows_numerics::Vector2 {
+                    X: r.left,
+                    Y: r.bottom,
+                },
+            },
+            None,
+            &collection,
+        )
+    }
+}
+
+pub(crate) fn fill_vertical(
+    ctx: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    radius: f32,
+    stops: &[(f32, Color)],
+) -> Result<()> {
+    let brush = vertical_brush(ctx, r, stops)?;
+    unsafe {
+        ctx.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &brush,
+        );
+    }
+    Ok(())
+}
+
+fn stroke_vertical(
+    ctx: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    radius: f32,
+    width: f32,
+    stops: &[(f32, Color)],
+) -> Result<()> {
+    let brush = vertical_brush(ctx, r, stops)?;
+    unsafe {
+        ctx.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &brush,
+            width,
+            None,
+        );
+    }
+    Ok(())
+}
+
+/// The bar's look (`topbar.style`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarStyle {
+    /// Lightly tinted glass over the app's color. Clear over the desktop.
+    Glass,
+    /// The color of the app below, its groups in lighter capsules.
+    Islands,
+    Flat,
+}
+
+impl BarStyle {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "islands" => Self::Islands,
+            "flat" => Self::Flat,
+            _ => Self::Glass,
+        }
+    }
+}
+
+/// Duration in ms for the hover highlight to glide into place or fade.
+pub(crate) const HOVER_MS: i64 = 260;
+/// The hover highlight grows from this size as it appears, and shrinks a
+/// little as it goes.
+pub(crate) const HOVER_FROM: f32 = 0.82;
+pub(crate) const HOVER_TO: f32 = 0.9;
+/// How long the capsules take to fade in or out.
+const CAPSULE_FADE_MS: i64 = 220;
+
+/// Capsules sit this far from the bar's top and bottom (DIPs).
+const CAPSULE_MARGIN: f32 = 4.0;
+/// The tray arrow turning.
+const ARROW_TURN_MS: i64 = 220;
+/// Room inside a capsule before its first and after its last item.
+const CAPSULE_PAD: f32 = 10.0;
+/// Space between two capsules.
+pub(crate) const CAPSULE_GAP: f32 = 8.0;
+
+/// Which capsule a zone sits in: Start and the app, the stats, then the
+/// tray, status icons and clock.
+fn group_of(zone: Zone) -> u8 {
+    match zone {
+        Zone::Start | Zone::App => 0,
+        Zone::Stats => 1,
+        _ => 2,
+    }
+}
+
+/// What a bar shows, in `root`: its glass, the two backdrops that take
+/// the color of the window below, the hover highlight and the content.
+struct BarVisuals {
+    glass: Glass,
+    backdrops: [SpriteVisual; 2],
+    capsule_surface: CompositionDrawingSurface,
+    capsules: SpriteVisual,
+    hover_brush: CompositionColorBrush,
+    hover_visual: SpriteVisual,
+    hover_clip: CompositionRoundedRectangleGeometry,
+    surface: CompositionDrawingSurface,
+    content: SpriteVisual,
+}
+
+/// `backdrops`: the ones a bar already shows, kept with what they show,
+/// so a restyle does not fade the window's color out and back in.
+fn bar_visuals(
+    gfx: &Gfx,
+    root: &ContainerVisual,
+    w: i32,
+    h: i32,
+    config: &Config,
+    backdrops: Option<[SpriteVisual; 2]>,
+) -> Result<BarVisuals> {
+    let t = &config.topbar;
+    let glass = Glass::new(
+        gfx,
+        0.0,
+        config.theme.bar_tint,
+        config.theme.glass_highlight,
+        Edge::Bottom,
+    )?;
+    glass.set_bounds(0.0, 0.0, w as f32, h as f32)?;
+    root.Children()?.InsertAtTop(&glass.frame)?;
+    let c = &gfx.compositor;
+    let backdrop = || -> Result<SpriteVisual> {
+        let v = c.CreateSpriteVisual()?;
+        v.SetRelativeSizeAdjustment(crate::gfx::v2(1.0, 1.0))?;
+        v.SetOpacity(0.0)?;
+        gfx.implicit(&v.cast()?, &["Opacity"], BACKDROP_FADE_MS)?;
+        root.Children()?.InsertAtTop(&v)?;
+        Ok(v)
+    };
+    let backdrops = match backdrops {
+        Some(kept) => {
+            for v in &kept {
+                root.Children()?.InsertAtTop(v)?;
+            }
+            kept
+        }
+        None => [backdrop()?, backdrop()?],
+    };
+    // With glass capsules, only the capsules need glass. The bar matches
+    // the app below it and stays clear over the desktop.
+    if BarStyle::parse(&t.style) == BarStyle::Glass {
+        glass.frame.SetOpacity(0.0)?;
+    }
+    let capsule_surface = gfx.surface(w as f32, h as f32)?;
+    let capsules = gfx.sprite(&capsule_surface)?;
+    gfx.implicit(&capsules.cast()?, &["Opacity"], CAPSULE_FADE_MS)?;
+    root.Children()?.InsertAtTop(&capsules)?;
+    let hover_brush = c.CreateColorBrush()?;
+    let hover_visual = c.CreateSpriteVisual()?;
+    hover_visual.SetBrush(&hover_brush)?;
+    hover_visual.SetOpacity(0.0)?;
+    let hover_clip = c.CreateRoundedRectangleGeometry()?;
+    gfx.bind(&hover_clip.cast()?, "Size", "frame.Size", &hover_visual.cast()?)?;
+    hover_visual.SetClip(&c.CreateGeometricClipWithGeometry(&hover_clip)?)?;
+    root.Children()?.InsertAtTop(&hover_visual)?;
+    let surface = gfx.surface(w as f32, h as f32)?;
+    let content = gfx.sprite(&surface)?;
+    root.Children()?.InsertAtTop(&content)?;
+    Ok(BarVisuals {
+        glass,
+        backdrops,
+        capsule_surface,
+        capsules,
+        hover_brush,
+        hover_visual,
+        hover_clip,
+        surface,
+        content,
+    })
+}
+
+impl TopBar {
+    pub fn new(
+        gfx: &Gfx,
+        class: PCWSTR,
+        monitor: &Monitor,
+        config: &Config,
+        callback: u32,
+    ) -> Result<Self> {
+        let t = &config.topbar;
+        let scale = monitor.scale;
+        let height_px = (t.height * scale).round() as i32;
+        let hwnd = win::create_surface_window(class, "Taskless Bar", monitor.rect)?;
+        let mut r = RECT {
+            bottom: monitor.rect.top + height_px,
+            ..monitor.rect
+        };
+        // Registered either way, to hear about full-screen apps; the strip is
+        // only reserved when asked.
+        let registered = appbar::register(hwnd, callback);
+        let reserved = registered && t.reserve_space;
+        if reserved {
+            r = appbar::reserve(hwnd, monitor.rect, appbar::Side::Top, height_px);
+        }
+        // The window reaches a little below the reserved strip, over the
+        // top edge of the window under it.
+        let style = BarStyle::parse(&t.style);
+        // The glass bar is see-through: no app color, no reach over it.
+        let adaptive = t.adaptive_tint;
+        let overlap_px = if adaptive {
+            (OVERLAP * scale).round() as i32
+        } else {
+            0
+        };
+        r.bottom += overlap_px;
+        let (w, h) = win::rect_wh(&r);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                r.left,
+                r.top,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            )?;
+        }
+        let (target, base) = gfx.target(hwnd)?;
+        // Everything slides together when a full-screen app takes the screen.
+        let root = gfx.compositor.CreateContainerVisual()?;
+        root.SetRelativeSizeAdjustment(crate::gfx::v2(1.0, 1.0))?;
+        base.Children()?.InsertAtTop(&root)?;
+        let v = bar_visuals(gfx, &root, w, h, config, None)?;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        Ok(Self {
+            hwnd,
+            monitor: monitor.clone(),
+            scale,
+            reserved,
+            registered,
+            height_px,
+            _target: target,
+            _glass: v.glass,
+            stage: root,
+            content: v.content,
+            surface: v.surface,
+            width: w as f32 / scale,
+            height: (h - overlap_px) as f32 / scale,
+            zones: Vec::new(),
+            right_edge: 0.0,
+            pills: Vec::new(),
+            arrow: None,
+            tray_open: false,
+            hover: None,
+            tracking: false,
+            font: config.theme.font.clone(),
+            icon_font: config.theme.icon_font.clone(),
+            font_size: t.font_size,
+            text: config.theme.text,
+            adaptive,
+            backdrops: v.backdrops,
+            front: 0,
+            shown_row: None,
+            theme_text: config.theme.text,
+            overlap_px,
+            raw_background: None,
+            tray_bitmaps: std::collections::HashMap::new(),
+            tray_keys: Vec::new(),
+            style,
+            hover_visual: v.hover_visual,
+            hover_brush: v.hover_brush,
+            hover_clip: v.hover_clip,
+            hover_shown: false,
+            hover_x: 0.0,
+            capsule_surface: v.capsule_surface,
+            capsules: v.capsules,
+            over_window: false,
+            highlight: config.theme.glass_highlight,
+            capsule_light: None,
+        })
+        .and_then(|bar| {
+            bar.show_capsules()?;
+            Ok(bar)
+        })
+    }
+
+    /// Capsules over a window, none over the desktop (or always, when the
+    /// bar does not follow the window below).
+    fn show_capsules(&self) -> Result<()> {
+        let shown = !self.adaptive || self.over_window;
+        self.capsules.SetOpacity(if shown { 1.0 } else { 0.0 })
+    }
+
+    /// Follows a new config in the same window: its height and reach,
+    /// glass, style and text change in place, drawn by the next `render`.
+    /// False when it cannot: the screen changed, or the reserved space was
+    /// switched (then build a new bar).
+    pub fn restyle(&mut self, gfx: &Gfx, monitor: &Monitor, config: &Config) -> Result<bool> {
+        let t = &config.topbar;
+        if monitor.scale != self.scale
+            || monitor.rect != self.monitor.rect
+            || (t.reserve_space && self.registered) != self.reserved
+        {
+            return Ok(false);
+        }
+        self.monitor = monitor.clone();
+        let scale = self.scale;
+        let height_px = (t.height * scale).round() as i32;
+        let mut r = RECT {
+            bottom: monitor.rect.top + height_px,
+            ..monitor.rect
+        };
+        if self.reserved {
+            r = appbar::reserve(self.hwnd, monitor.rect, appbar::Side::Top, height_px);
+        }
+        let adaptive = t.adaptive_tint;
+        let overlap_px = if adaptive {
+            (OVERLAP * scale).round() as i32
+        } else {
+            0
+        };
+        r.bottom += overlap_px;
+        let (w, h) = win::rect_wh(&r);
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                r.left,
+                r.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
+        }
+        self.stage.Children()?.RemoveAll()?;
+        self.arrow = None;
+        let kept = self.backdrops.clone();
+        let v = bar_visuals(gfx, &self.stage, w, h, config, Some(kept))?;
+        self._glass = v.glass;
+        self.backdrops = v.backdrops;
+        self.hover_brush = v.hover_brush;
+        self.hover_visual = v.hover_visual;
+        self.hover_clip = v.hover_clip;
+        self.capsule_surface = v.capsule_surface;
+        self.capsules = v.capsules;
+        self.surface = v.surface;
+        self.content = v.content;
+        self.height_px = height_px;
+        self.width = w as f32 / scale;
+        self.height = (h - overlap_px) as f32 / scale;
+        self.overlap_px = overlap_px;
+        self.adaptive = adaptive;
+        self.style = BarStyle::parse(&t.style);
+        self.font = config.theme.font.clone();
+        self.icon_font = config.theme.icon_font.clone();
+        self.font_size = t.font_size;
+        self.text = config.theme.text;
+        self.theme_text = config.theme.text;
+        self.highlight = config.theme.glass_highlight;
+        self.capsule_light = None;
+        self.hover = None;
+        self.hover_shown = false;
+        self.zones.clear();
+        self.pills.clear();
+        self.show_capsules()?;
+        Ok(true)
+    }
+
+    pub fn registered(&self) -> bool {
+        self.registered
+    }
+
+    /// The appbar strip excludes the extra pixels used to blend into the
+    /// window below. Discard stale geometry during monitor changes.
+    pub fn reserved_strip(&self) -> Option<RECT> {
+        if !self.reserved {
+            return None;
+        }
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut r).ok()? };
+        r.bottom -= self.overlap_px;
+        let bounds = self.monitor.rect;
+        (r.left >= bounds.left && r.right <= bounds.right
+            && r.top >= bounds.top && r.bottom <= bounds.bottom
+            && r.bottom - r.top == self.height_px).then_some(r)
+    }
+
+    /// Moves the bar if the shell now grants a different strip (the work
+    /// area changed under it).
+    pub fn reposition(&self) {
+        if !self.reserved {
+            return;
+        }
+        let mut want = appbar::query(
+            self.hwnd,
+            self.monitor.rect,
+            appbar::Side::Top,
+            self.height_px,
+        );
+        want.bottom += self.overlap_px;
+        let mut current = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut current);
+        }
+        if want == current {
+            return;
+        }
+        let mut r = appbar::reserve(
+            self.hwnd,
+            self.monitor.rect,
+            appbar::Side::Top,
+            self.height_px,
+        );
+        r.bottom += self.overlap_px;
+        let (w, h) = win::rect_wh(&r);
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                r.left,
+                r.top,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn destroy(&mut self) {
+        if self.registered {
+            appbar::unregister(self.hwnd);
+        }
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    /// Slides the bar up out of sight (then hides the window, so nothing
+    /// sits above a full-screen app), or shows it and slides it back down.
+    pub fn slide(&self, gfx: &Gfx, visible: bool) -> Result<()> {
+        let (to, ms) = if visible {
+            (0.0, 240)
+        } else {
+            (-((self.height_px + self.overlap_px) as f32) - 2.0, 280)
+        };
+        if visible {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        let anim = gfx.compositor.CreateScalarKeyFrameAnimation()?;
+        anim.InsertKeyFrameWithEasingFunction(1.0, to, &gfx.ease()?)?;
+        anim.SetDuration(windows::Foundation::TimeSpan {
+            Duration: ms * 10_000,
+        })?;
+        self.stage.StartAnimation(h!("Offset.Y"), &anim)?;
+        if !visible {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_HIDE, crate::gfx::anim_ms(ms as u64) + 40, None);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn on_timer(&self, id: usize) {
+        if id == TIMER_HIDE {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn on_appbar_moved(&self) {
+        if self.reserved {
+            appbar::notify_moved(self.hwnd);
+        }
+    }
+
+    fn text(
+        &self,
+        gfx: &Gfx,
+        s: &str,
+        weight: DWRITE_FONT_WEIGHT,
+        family: &str,
+    ) -> Result<TextBlock> {
+        let format = gfx.text_format(family, self.font_size, weight)?;
+        let block = gfx.layout(s, &format, self.height)?;
+        unsafe {
+            // Tabular figures keep numbers from jiggling as they change.
+            let typo = gfx.dwrite.CreateTypography()?;
+            typo.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            })?;
+            block.layout.SetTypography(
+                &typo,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: u32::MAX,
+                },
+            )?;
+        }
+        Ok(block)
+    }
+
+    pub fn render(&mut self, gfx: &Gfx, c: &Content) -> Result<()> {
+        let mut pieces: Vec<(Zone, Piece, f32)> = Vec::new();
+        pieces.push((Zone::Start, Piece::Logo, 16.0));
+        if !c.app.is_empty() {
+            let b = self.text(gfx, &c.app, DWRITE_FONT_WEIGHT_BOLD, &self.font.clone())?;
+            let w = b.width;
+            pieces.push((Zone::App, Piece::Text(b, self.text), w));
+        }
+        let left_count = pieces.len();
+        for (name, text) in &c.modules {
+            let b = self.text(gfx, text, DWRITE_FONT_WEIGHT_MEDIUM, &self.font.clone())?;
+            let reserve = self.text(
+                gfx,
+                crate::format::template(name, c.lang),
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                &self.font.clone(),
+            )?;
+            let w = b.width.max(reserve.width);
+            pieces.push((Zone::Stats, Piece::Text(b, self.text), w));
+        }
+        // Tray icons, after the stats and before the system status icons,
+        // like extras in the macOS menu bar; the arrow to the others first,
+        // as on Windows (pointing down: the list opens below).
+        if c.tray_more {
+            let b = self.text(gfx, "\u{E70D}", DWRITE_FONT_WEIGHT_NORMAL, &self.icon_font.clone())?;
+            let (left, w) = b.ink();
+            pieces.push((Zone::TrayMore, Piece::Arrow(b, left), w));
+        }
+        let mut bitmaps = std::collections::HashMap::new();
+        for (i, t) in c.tray.iter().enumerate() {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&t.pixels, &mut hasher);
+            let hash = std::hash::Hasher::finish(&hasher);
+            let bitmap = match self.tray_bitmaps.remove(&t.key) {
+                Some((h, b)) if h == hash => b,
+                _ => gfx.bitmap_bgra(&t.pixels, t.size, t.size)?,
+            };
+            pieces.push((Zone::Tray(i), Piece::Icon(bitmap.clone()), TRAY_ICON));
+            bitmaps.insert(t.key, (hash, bitmap));
+        }
+        self.tray_bitmaps = bitmaps;
+        self.tray_keys = c.tray.iter().map(|t| t.key).collect();
+        // Match status glyphs to the tray icon size. Draw the Control
+        // Center icon at the same size with matching 1-DIP strokes.
+        let icon = self.icon_size();
+        let icon_format = gfx.text_format(&self.icon_font, icon, DWRITE_FONT_WEIGHT_NORMAL)?;
+        for (zone, glyph) in [(Zone::Network, c.network_glyph), (Zone::Sound, c.sound_glyph)] {
+            let b = gfx.layout(&glyph.to_string(), &icon_format, self.height)?;
+            let (left, w) = b.ink();
+            pieces.push((zone, Piece::Glyph(b, self.text, left), w));
+        }
+        pieces.push((Zone::Control, Piece::Control, icon));
+        // The clock ends the row: as wide as its ink too, so that the
+        // capsule's two margins are its padding alone.
+        let b = self.text(gfx, &c.clock, DWRITE_FONT_WEIGHT_MEDIUM, &self.font.clone())?;
+        let (left, w) = b.ink();
+        pieces.push((Zone::Clock, Piece::Glyph(b, self.text, left), w));
+
+        let islands = self.style != BarStyle::Flat;
+        let (xs, capsules) =
+            layout_row(self.width, self.height, &pieces, left_count, islands)
+                .unwrap_or_default();
+        self.zones.clear();
+        let (h, glyph, style) = (self.height, self.text, self.style);
+        let (top, ch) = (CAPSULE_MARGIN, self.height - 2.0 * CAPSULE_MARGIN);
+        let paint = match style {
+            BarStyle::Glass => CapsuleStyle::Frost,
+            _ => CapsuleStyle::Veil,
+        };
+        if style != BarStyle::Flat && self.capsule_light.is_none() {
+            self.capsule_light = paint.light(gfx, ch / 2.0, self.scale, self.highlight)?;
+        }
+        let light = self.capsule_light.clone();
+        let scale = self.scale;
+        // Glass capsules under each group, in their own layer: a veil of
+        // the text's color (lighter on a dark bar, darker on a light one)
+        // and the dock's edge light. Only Islands adds a hairline on light.
+        gfx.draw(&self.capsule_surface, self.scale, |ctx| {
+            let dark_bar = glyph.luminance() > 0.5;
+            for &(x, w) in &capsules {
+                let r = gfx::rect(x, top, w, ch);
+                paint_capsule(ctx, r, paint, dark_bar, light.as_ref(), scale)?;
+            }
+            Ok(())
+        })?;
+        // Highlight each stat independently. All stats open Task Manager.
+        let around = |x: f32, w: f32| {
+            if capsules.is_empty() {
+                gfx::rect(x - 6.0, 3.0, w + 12.0, h - 6.0)
+            } else {
+                gfx::rect(x - 6.0, top, w + 12.0, ch)
+            }
+        };
+        let zones: Vec<(Zone, D2D_RECT_F)> = pieces
+            .iter()
+            .zip(&xs)
+            .map(|((zone, _, w), x)| (*zone, around(*x, *w)))
+            .collect();
+        // Reserve each stat's widest value but centre the highlight on its
+        // actual text. Align the first and last stats to the outer edges to
+        // keep the capsule padding even. Centre the others in their slots.
+        let first_stat = pieces.iter().position(|(zone, _, _)| *zone == Zone::Stats);
+        let last_stat = pieces.iter().rposition(|(zone, _, _)| *zone == Zone::Stats);
+        let text_x = |i: usize, x: f32, w: f32, bw: f32| {
+            if Some(i) == last_stat {
+                x + w - bw
+            } else if Some(i) == first_stat {
+                x
+            } else {
+                x + (w - bw) / 2.0
+            }
+        };
+        let pills: Vec<D2D_RECT_F> = pieces
+            .iter()
+            .zip(&xs)
+            .enumerate()
+            .map(|(i, ((_, piece, w), x))| match piece {
+                Piece::Text(block, _) => {
+                    let bw = block.width.min(*w);
+                    around(text_x(i, *x, *w, bw), bw)
+                }
+                _ => around(*x, *w),
+            })
+            .collect();
+        gfx.draw(&self.surface, self.scale, |ctx| {
+            for (i, ((_, piece, w), x)) in pieces.iter().zip(&xs).enumerate() {
+                match piece {
+                    Piece::Logo => draw_logo(ctx, *x, h, *w, glyph)?,
+                    // In the middle of its room: a stat keeps room for its
+                    // widest text, which put all of it on the capsule's
+                    // right before.
+                    Piece::Text(block, color) => {
+                        let bw = block.width.min(*w);
+                        gfx::draw_text(ctx, block, text_x(i, *x, *w, bw), 0.0, *color)?
+                    }
+                    Piece::Glyph(block, color, left) => gfx::draw_text(ctx, block, *x - left, 0.0, *color)?,
+                    Piece::Arrow(..) => {}
+                    Piece::Control => draw_control(ctx, *x, h, icon, glyph)?,
+                    Piece::Icon(bitmap) => unsafe {
+                        let top = (h - TRAY_ICON) / 2.0;
+                        ctx.DrawBitmap(
+                            bitmap,
+                            Some(&gfx::rect(*x, top, TRAY_ICON, TRAY_ICON)),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            None,
+                            None,
+                        );
+                    },
+                }
+            }
+            Ok(())
+        })?;
+        self.right_edge = match (capsules.last(), xs.last(), pieces.last()) {
+            (Some(&(x, w)), _, _) => x + w,
+            (None, Some(&x), Some((_, _, w))) => x + w,
+            _ => self.width,
+        };
+        let arrow = pieces
+            .iter()
+            .zip(&xs)
+            .find_map(|((_, piece, w), x)| match piece {
+                Piece::Arrow(b, left) => Some((b, *x, *w, *left)),
+                _ => None,
+            });
+        self.place_arrow(gfx, arrow)?;
+        self.zones = zones;
+        self.pills = pills;
+        let _ = &self.content;
+        self.place_hover(gfx)
+    }
+
+    /// Fade in at the first hovered zone, glide between zones and fade out
+    /// when the pointer leaves.
+    fn place_hover(&mut self, gfx: &Gfx) -> Result<()> {
+        let s = self.scale;
+        let target = self.hover_rect();
+        if cfg!(debug_assertions) && std::env::var("TASKLESS_DEMO_BAR_HOVER").is_ok() {
+            crate::log!("bar hover: {:?} at {:?}", self.hover, target);
+        }
+        let Some(r) = target else {
+            // Fades and shrinks a little as it goes.
+            self.hover_visual.SetOpacity(0.0)?;
+            self.hover_visual
+                .SetScale(windows_numerics::Vector3 { X: HOVER_TO, Y: HOVER_TO, Z: 1.0 })?;
+            self.hover_shown = false;
+            return Ok(());
+        };
+        let round = if self.style == BarStyle::Flat {
+            6.0
+        } else {
+            (self.height - 2.0 * CAPSULE_MARGIN) / 2.0
+        };
+        self.hover_clip
+            .SetCornerRadius(crate::gfx::v2(round * s, round * s))?;
+        let alpha = if self.style == BarStyle::Glass { 0.16 } else { 0.14 };
+        self.hover_brush
+            .SetColor(crate::gfx::ui_color(self.text.with_alpha(alpha)))?;
+        let visual: Visual = self.hover_visual.cast()?;
+        let scale = |v: f32| windows_numerics::Vector3 { X: v, Y: v, Z: 1.0 };
+        if !self.hover_shown {
+            // Placed without animation, small, then grown and faded in.
+            visual.SetImplicitAnimations(None)?;
+            self.hover_visual.SetScale(scale(HOVER_FROM))?;
+        }
+        let (w, h) = (((r.right - r.left) * s).round(), ((r.bottom - r.top) * s).round());
+        self.hover_visual
+            .SetOffset(crate::gfx::v3((r.left * s).round(), (r.top * s).round()))?;
+        self.hover_visual.SetSize(crate::gfx::v2(w, h))?;
+        self.hover_visual.SetCenterPoint(crate::gfx::v3(w / 2.0, h / 2.0))?;
+        if !self.hover_shown {
+            gfx.implicit(&visual, &["Offset", "Size", "Opacity", "Scale"], HOVER_MS)?;
+        }
+        self.hover_visual.SetScale(scale(1.0))?;
+        self.hover_visual.SetOpacity(1.0)?;
+        self.hover_shown = true;
+        Ok(())
+    }
+
+    /// The block of screen the bar samples: the top rows of whatever sits
+    /// just below it.
+    pub fn sample_rect(&self) -> RECT {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut r);
+        }
+        RECT {
+            left: r.left,
+            top: r.bottom,
+            right: r.right,
+            bottom: r.bottom + SAMPLE_ROWS,
+        }
+    }
+
+    /// The window reaching up against the bar (maximized, or snapped to
+    /// the top), if any; None over the desktop.
+    pub fn window_below(&self) -> Option<HWND> {
+        if !self.adaptive {
+            return None;
+        }
+        let sample = self.sample_rect();
+        window_against_bar((sample.left + sample.right) / 2, sample.top)
+    }
+
+    /// Hit testing follows the press, independently of colour sampling.
+    /// Two snapped windows can share the same top bar.
+    pub fn window_at_press(&self, x_px: i32) -> Option<HWND> {
+        let sample = self.sample_rect();
+        window_against_bar(sample.left + x_px, sample.top)
+    }
+
+    /// The dominant color GDI last read below the bar (None over the
+    /// desktop).
+    pub fn raw_background(&self) -> Option<Color> {
+        self.raw_background
+    }
+
+    /// Shows the next sample even if it looks like the last one (the way
+    /// its colors are converted changed).
+    pub fn forget_shown(&mut self) {
+        self.shown_row = None;
+    }
+
+    /// Makes the bar continue the window below it: the top row of that
+    /// window, captured and stretched down over the bar, so every tab,
+    /// border and color runs on without a seam. Over the desktop (nothing
+    /// maximized against the bar) it stays glass. `tone` gives, for the
+    /// dominant color GDI read, how to convert it into what the bar must
+    /// paint on an HDR screen. Returns true if the text color flipped,
+    /// which needs a redraw.
+    pub fn match_window_below(
+        &mut self,
+        gfx: &Gfx,
+        below: Option<HWND>,
+        tone: impl FnOnce(Color) -> Option<hdr::Tone>,
+    ) -> Result<bool> {
+        if !self.adaptive {
+            return Ok(false);
+        }
+        let r = self.sample_rect();
+        let width = r.right - r.left;
+        // The top few rows of the window, reduced column by column to their
+        // dominant pixel: a thin lighter band at a window's very top (common
+        // in Chromium apps) must not set the bar's color.
+        let row = below.and_then(|_| {
+            win::capture_rows(r.left, r.top, width, SAMPLE_ROWS)
+                .map(|block| win::column_medians(&block, width as usize, SAMPLE_ROWS as usize))
+        });
+        self.raw_background = row.as_deref().map(win::median_color);
+        let tone = self.raw_background.and_then(tone);
+        let fingerprint = row.as_deref().map(|px| {
+            let ratio = tone.map_or(1.0, |t| t.gain / t.white);
+            fingerprint(px) ^ ratio.to_bits() as u64
+        });
+        if fingerprint == self.shown_row {
+            return Ok(false);
+        }
+        self.shown_row = fingerprint;
+        let text = match row {
+            Some(mut px) => {
+                let background = win::median_color(&px);
+                keep_background(&mut px, background);
+                smooth_grain(&mut px);
+                if let Some(tone) = tone {
+                    tone.apply(&mut px);
+                }
+                let mut shown = [background.b, background.g, background.r, 255];
+                if let Some(tone) = tone {
+                    tone.apply(&mut shown);
+                }
+                let background = Color::rgba(shown[2], shown[1], shown[0], 255);
+                let bitmap = gfx.bitmap_bgra(&px, width as u32, 1)?;
+                let surface = gfx.surface(width as f32, 1.0)?;
+                gfx.draw(&surface, 1.0, |ctx| unsafe {
+                    ctx.DrawBitmap(
+                        &bitmap,
+                        Some(&gfx::rect(0.0, 0.0, width as f32, 1.0)),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        None,
+                        None,
+                    );
+                    Ok(())
+                })?;
+                let back = 1 - self.front;
+                let brush = gfx.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+                // Stretch the single row down the whole bar (the default keeps
+                // the aspect ratio and shows a 1 px line).
+                brush.SetStretch(CompositionStretch::Fill)?;
+                // Pixel for pixel across: no smoothing of fine lines.
+                brush.SetBitmapInterpolationMode(
+                    CompositionBitmapInterpolationMode::NearestNeighbor,
+                )?;
+                self.backdrops[back].SetBrush(&brush)?;
+                self.backdrops[back].SetOpacity(1.0)?;
+                self.backdrops[self.front].SetOpacity(0.0)?;
+                self.front = back;
+                self._glass.set_edge_visible(false)?;
+                self.over_window = true;
+                self.show_capsules()?;
+                background.text_on()
+            }
+            None => {
+                for b in &self.backdrops {
+                    b.SetOpacity(0.0)?;
+                }
+                self._glass.set_edge_visible(true)?;
+                self.over_window = false;
+                self.show_capsules()?;
+                self.theme_text
+            }
+        };
+        let flipped = text != self.text;
+        self.text = text;
+        Ok(flipped)
+    }
+
+    /// The tray icon drawn as `Zone::Tray(i)`.
+    pub fn tray_key(&self, i: usize) -> Option<crate::tray::Key> {
+        self.tray_keys.get(i).copied()
+    }
+
+    pub fn zone_at(&self, x_px: i32, y_px: i32) -> Option<Zone> {
+        let (x, y) = (x_px as f32 / self.scale, y_px as f32 / self.scale);
+        self.zones
+            .iter()
+            .find(|(_, r)| x >= r.left && x < r.right && y >= 0.0 && y < self.height)
+            .map(|(z, _)| *z)
+    }
+
+    /// Updates the hover highlight. Returns true if a redraw is needed.
+    pub fn on_mouse_move(&mut self, x_px: i32, y_px: i32) -> bool {
+        // Debug builds: TASKLESS_DEMO_BAR_HOVER keeps a posted hover (no
+        // leave tracking), to screenshot the highlight without the mouse.
+        let demo = cfg!(debug_assertions) && std::env::var("TASKLESS_DEMO_BAR_HOVER").is_ok();
+        if !self.tracking && !demo {
+            let mut t = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                cbSize: size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>()
+                    as u32,
+                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut t);
+            }
+            self.tracking = true;
+        }
+        let before = self.hover_rect();
+        self.hover_x = x_px as f32 / self.scale;
+        let zone = self.zone_at(x_px, y_px).filter(|z| *z != Zone::App);
+        if demo {
+            crate::log!(
+                "bar move ({x_px}, {y_px}) -> {zone:?}, {} zones, width {}, scale {}",
+                self.zones.len(),
+                self.width,
+                self.scale
+            );
+        }
+        self.hover = zone;
+        before.map(|r| (r.left, r.right)) != self.hover_rect().map(|r| (r.left, r.right))
+    }
+
+    /// The hovered piece's rectangle: the one of the hovered zone under the
+    /// pointer (a zone may have several, the stats one per stat).
+    fn hover_rect(&self) -> Option<D2D_RECT_F> {
+        let zone = self.hover?;
+        let mut mine = self.zones.iter().enumerate().filter(|(_, (z, _))| *z == zone);
+        let first = mine.clone().next().map(|(i, _)| i);
+        let i = mine
+            .find(|(_, (_, r))| self.hover_x >= r.left && self.hover_x < r.right)
+            .map(|(i, _)| i)
+            .or(first)?;
+        self.pills.get(i).copied()
+    }
+
+    pub fn hovered(&self) -> Option<Zone> {
+        self.hover
+    }
+
+    pub fn on_mouse_leave(&mut self) -> bool {
+        self.tracking = false;
+        self.hover.take().is_some()
+    }
+
+    /// Bottom-left screen point under a zone, for anchoring menus.
+    /// A zone's rectangle on screen, in pixels.
+    pub fn zone_screen_rect(&self, zone: Zone) -> Option<RECT> {
+        let r = self.zones.iter().find(|(z, _)| *z == zone)?.1;
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        let px = |v: f32| (v * self.scale).round() as i32;
+        Some(RECT {
+            left: wr.left + px(r.left),
+            top: wr.top + px(r.top),
+            right: wr.left + px(r.right),
+            bottom: wr.top + px(r.bottom),
+        })
+    }
+
+    /// The tray icons' area (arrow included) on screen, if any is shown.
+    pub fn tray_screen_rect(&self) -> Option<RECT> {
+        self.zones
+            .iter()
+            .filter(|(z, _)| matches!(z, Zone::Tray(_) | Zone::TrayMore))
+            .filter_map(|(z, _)| self.zone_screen_rect(*z))
+            .reduce(|a, b| RECT {
+                left: a.left.min(b.left),
+                top: a.top.min(b.top),
+                right: a.right.max(b.right),
+                bottom: a.bottom.max(b.bottom),
+            })
+    }
+
+    /// Bottom-centre screen point under a zone.
+    pub fn zone_centre(&self, zone: Zone) -> POINT {
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        let r = self
+            .zones
+            .iter()
+            .find(|(z, _)| *z == zone)
+            .map(|(_, r)| *r)
+            .unwrap_or_default();
+        POINT {
+            x: wr.left + ((r.left + r.right) / 2.0 * self.scale) as i32,
+            y: wr.bottom,
+        }
+    }
+
+    /// The tray arrow at `x` (DIPs), `w` wide, made or drawn again if its
+    /// color or width changed; hidden without one.
+    fn place_arrow(&mut self, gfx: &Gfx, arrow: Option<(&TextBlock, f32, f32, f32)>) -> Result<()> {
+        let Some((block, x, w, left)) = arrow else {
+            if let Some((v, _, _)) = &self.arrow {
+                v.SetOpacity(0.0)?;
+            }
+            return Ok(());
+        };
+        let s = self.scale;
+        let (pw, ph) = ((w * s).ceil(), (self.height * s).ceil());
+        let stale = self.arrow.as_ref().is_none_or(|(_, c, aw)| *c != self.text || *aw != w);
+        if stale {
+            let surface = gfx.surface(pw, ph)?;
+            let color = self.text;
+            gfx.draw(&surface, s, |ctx| gfx::draw_text(ctx, block, -left, 0.0, color))?;
+            let v = match self.arrow.take() {
+                Some((v, _, _)) => v,
+                None => {
+                    let v = gfx.compositor.CreateSpriteVisual()?;
+                    v.SetRotationAngleInDegrees(if self.tray_open { 180.0 } else { 0.0 })?;
+                    gfx.implicit(&v.cast()?, &["RotationAngleInDegrees"], ARROW_TURN_MS)?;
+                    self.stage.Children()?.InsertAtTop(&v)?;
+                    v
+                }
+            };
+            v.SetBrush(&gfx.compositor.CreateSurfaceBrushWithSurface(&surface)?)?;
+            v.SetSize(crate::gfx::v2(pw, ph))?;
+            // Turns about the glyph's middle.
+            v.SetCenterPoint(crate::gfx::v3(w * s / 2.0, ph / 2.0))?;
+            self.arrow = Some((v, self.text, w));
+        }
+        if let Some((v, _, _)) = &self.arrow {
+            v.SetOffset(crate::gfx::v3((x * s).round(), 0.0))?;
+            v.SetOpacity(1.0)?;
+        }
+        Ok(())
+    }
+
+    /// The hidden icons' grid opened or closed: the arrow turns up or back.
+    pub fn set_tray_open(&mut self, open: bool) {
+        self.tray_open = open;
+        if let Some((v, _, _)) = &self.arrow {
+            let _ = v.SetRotationAngleInDegrees(if open { 180.0 } else { 0.0 });
+        }
+    }
+
+    /// Where the bar's last capsule ends on screen (pixels), or its
+    /// window's right edge before it is laid out.
+    pub fn right_edge(&self) -> i32 {
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        if self.right_edge > 0.0 {
+            wr.left + (self.right_edge * self.scale).round() as i32
+        } else {
+            wr.right
+        }
+    }
+
+    /// The status icons' box (DIPs): the tray icons' at the default text
+    /// size, following the text size.
+    fn icon_size(&self) -> f32 {
+        (TRAY_ICON * self.font_size / 13.0).round()
+    }
+
+    /// Pixels per DIP on its screen.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub fn zone_point(&self, zone: Zone) -> POINT {
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        let r = self
+            .zones
+            .iter()
+            .find(|(z, _)| *z == zone)
+            .map(|(_, r)| *r)
+            .unwrap_or_default();
+        POINT {
+            x: wr.left + (r.left * self.scale) as i32,
+            y: wr.bottom,
+        }
+    }
+}
+
+/// Lays the pieces out in a row: the first `left` pieces at the start, the
+/// rest at the end. Returns each piece's x in DIPs.
+/// Lays the pieces out: the first `left` on the left, the rest on the
+/// right. With `islands`, each run of pieces of one group (`group_of`)
+/// gets room for a capsule around it; returns each piece's x and each
+/// capsule's (x, width).
+#[allow(clippy::type_complexity)]
+pub(crate) fn layout_row<T>(
+    width: f32,
+    height: f32,
+    pieces: &[(Zone, T, f32)],
+    left: usize,
+    islands: bool,
+) -> std::result::Result<(Vec<f32>, Vec<(f32, f32)>), taffy::TaffyError> {
+    let mut tree: TaffyTree<()> = TaffyTree::new();
+    let leaf = |tree: &mut TaffyTree<()>, w: f32| {
+        tree.new_leaf(Style {
+            size: Size {
+                width: length(w),
+                height: length(height),
+            },
+            flex_shrink: 0.0,
+            ..Default::default()
+        })
+    };
+    let pad = if islands { CAPSULE_PAD } else { 0.0 };
+    let group = |tree: &mut TaffyTree<()>, nodes: &[NodeId], gap: f32, pad: f32| {
+        tree.new_with_children(
+            Style {
+                flex_direction: FlexDirection::Row,
+                align_items: Some(AlignItems::Center),
+                gap: Size {
+                    width: length(gap),
+                    height: zero(),
+                },
+                padding: taffy::Rect {
+                    left: length(pad),
+                    right: length(pad),
+                    top: zero(),
+                    bottom: zero(),
+                },
+                ..Default::default()
+            },
+            nodes,
+        )
+    };
+    // Pieces in runs of one group, each run a node of its own.
+    let mut leaves = Vec::new();
+    let mut runs: Vec<(bool, Vec<NodeId>)> = Vec::new();
+    for (i, (zone, _, w)) in pieces.iter().enumerate() {
+        let n = leaf(&mut tree, *w)?;
+        leaves.push(n);
+        let on_left = i < left;
+        let new_run = i == 0
+            || i == left
+            || group_of(pieces[i - 1].0) != group_of(*zone);
+        if new_run {
+            runs.push((on_left, Vec::new()));
+        }
+        if let Some(run) = runs.last_mut() {
+            run.1.push(n);
+        }
+    }
+    let mut run_nodes = Vec::new();
+    let (mut left_runs, mut right_runs) = (Vec::new(), Vec::new());
+    for (on_left, nodes) in &runs {
+        let gap = if *on_left { 14.0 } else { 16.0 };
+        let n = group(&mut tree, nodes, gap, pad)?;
+        run_nodes.push(n);
+        if *on_left {
+            left_runs.push(n)
+        } else {
+            right_runs.push(n)
+        }
+    }
+    let between = |side_gap: f32| if islands { CAPSULE_GAP } else { side_gap };
+    let l = group(&mut tree, &left_runs, between(14.0), 0.0)?;
+    let r = group(&mut tree, &right_runs, between(16.0), 0.0)?;
+    let root = tree.new_with_children(
+        Style {
+            size: Size {
+                width: length(width),
+                height: length(height),
+            },
+            justify_content: Some(JustifyContent::SpaceBetween),
+            align_items: Some(AlignItems::Center),
+            padding: taffy::Rect {
+                left: length(14.0_f32),
+                right: length(14.0_f32),
+                top: zero(),
+                bottom: zero(),
+            },
+            ..Default::default()
+        },
+        &[l, r],
+    )?;
+    tree.compute_layout(root, Size::MAX_CONTENT)?;
+    let mut xs = Vec::new();
+    let mut capsules = Vec::new();
+    let mut piece = 0;
+    for ((on_left, nodes), run) in runs.iter().zip(&run_nodes) {
+        let side = tree.layout(if *on_left { l } else { r })?.location.x;
+        let at = side + tree.layout(*run)?.location.x;
+        if islands {
+            capsules.push((at, tree.layout(*run)?.size.width));
+        }
+        for n in nodes {
+            xs.push(at + tree.layout(*n)?.location.x);
+            piece += 1;
+        }
+    }
+    debug_assert_eq!(piece, leaves.len());
+    Ok((xs, capsules))
+}
+
+/// Draws a nine-grid source (`side` pixels square, corners `inset`
+/// pixels) stretched over `dest` (DIPs, one DIP = `scale` pixels); the
+/// corners shrink if `dest` is too small for them.
+fn draw_nine(
+    ctx: &ID2D1DeviceContext,
+    bitmap: &ID2D1Bitmap1,
+    side: f32,
+    inset: f32,
+    dest: D2D_RECT_F,
+    scale: f32,
+) {
+    let half = ((dest.right - dest.left).min(dest.bottom - dest.top)) / 2.0;
+    let d = (inset / scale).min(half);
+    let src = [0.0, inset, side - inset, side];
+    let xs = [dest.left, dest.left + d, dest.right - d, dest.right];
+    let ys = [dest.top, dest.top + d, dest.bottom - d, dest.bottom];
+    for row in 0..3 {
+        for col in 0..3 {
+            let to = D2D_RECT_F {
+                left: xs[col],
+                top: ys[row],
+                right: xs[col + 1],
+                bottom: ys[row + 1],
+            };
+            if to.right <= to.left || to.bottom <= to.top {
+                continue;
+            }
+            let from = D2D_RECT_F {
+                left: src[col],
+                top: src[row],
+                right: src[col + 1],
+                bottom: src[row + 1],
+            };
+            unsafe {
+                ctx.DrawBitmap(
+                    bitmap,
+                    Some(&to),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    Some(&from),
+                    None,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn draw_logo(
+    ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    x: f32,
+    h: f32,
+    size: f32,
+    color: Color,
+) -> Result<()> {
+    let cell = (size - 1.5) / 2.0;
+    let top = (h - size) / 2.0;
+    for (cx, cy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        let r = gfx::rect(x + cx * (cell + 1.5), top + cy * (cell + 1.5), cell, cell);
+        gfx::fill_rounded(ctx, r, 1.2, color)?;
+    }
+    Ok(())
+}
+
+/// Control Center glyph: two toggles, like the macOS menu bar icon.
+/// The Control Center icon, two switches, in an `icon`-DIP box centred
+/// in the bar's height, with 1-DIP strokes like the icon font's glyphs.
+pub(crate) fn draw_control(
+    ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    x: f32,
+    h: f32,
+    icon: f32,
+    color: Color,
+) -> Result<()> {
+    let (th, gap, stroke) = (icon * 0.38, icon * 0.14, 1.0);
+    let top = (h - (2.0 * th + gap)) / 2.0;
+    for (row, knob_right) in [(0.0, false), (1.0, true)] {
+        let y = top + row * (th + gap);
+        let half = stroke / 2.0;
+        gfx::stroke_rounded(
+            ctx,
+            gfx::rect(x + half, y + half, icon - stroke, th - stroke),
+            (th - stroke) / 2.0,
+            stroke,
+            color,
+        )?;
+        // The knob: a full disc at one end (shrunk to fit the track, it
+        // was a dot that hardly showed).
+        let kx = if knob_right { x + icon - th } else { x };
+        gfx::fill_rounded(ctx, gfx::rect(kx, y, th, th), th / 2.0, color)?;
+    }
+    Ok(())
+}
+
+/// The window reaching the bar at this screen position.
+fn window_against_bar(x: i32, y: i32) -> Option<HWND> {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(root, &mut buf) as usize;
+        let class = String::from_utf16_lossy(&buf[..len]);
+        if matches!(class.as_str(), "Progman" | "WorkerW" | "TasklessSurface") {
+            return None;
+        }
+        let mut frame = RECT::default();
+        windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+            root,
+            windows::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut _ as _,
+            size_of::<RECT>() as u32,
+        )
+        .ok()?;
+        (frame.top <= y).then_some(root)
+    }
+}
+
+/// A cheap fingerprint of a pixel row, to skip redrawing an unchanged one.
+fn fingerprint(px: &[u8]) -> u64 {
+    px.iter()
+        .step_by(7)
+        .enumerate()
+        .fold(1469598103934665603u64, |h, (i, b)| {
+            (h ^ (*b as u64).wrapping_add(i as u64)).wrapping_mul(1099511628211)
+        })
+}
+
+/// Turns a captured row into a clean background: stretches of pixels far
+/// from the dominant color (a tab, an icon, text reaching that row) take
+/// that color. Everything else stays exactly as on screen, so gradients
+/// continue into the bar, and so do divider lines: a run of far pixels one
+/// or two wide is a line running down the window, kept as it is. (A blur
+/// used to soften the replaced runs; it only made thin lines look smeared,
+/// and the kept pixels are close enough to the background not to need it.)
+pub fn keep_background(px: &mut [u8], background: Color) {
+    const FAR: i32 = 36;
+    const LINE: usize = 2;
+    /// Thin runs this close to another far run are text (glyph stems), not
+    /// a divider: a divider stands alone. PowerPoint's presenter view has
+    /// its toolbar's text against the bar, and the stems ran down the bar
+    /// as streaks.
+    const CLUSTER: usize = 10;
+    let bg = [background.b, background.g, background.r];
+    let pixels = px.as_chunks_mut::<4>().0;
+    let far: Vec<bool> = pixels
+        .iter()
+        .map(|p| (0..3).map(|i| (p[i] as i32 - bg[i] as i32).abs()).sum::<i32>() > FAR)
+        .collect();
+    let mut runs = Vec::new();
+    let mut x = 0;
+    while x < far.len() {
+        if far[x] {
+            let start = x;
+            while x < far.len() && far[x] {
+                x += 1;
+            }
+            runs.push((start, x));
+        } else {
+            x += 1;
+        }
+    }
+    for (i, &(start, end)) in runs.iter().enumerate() {
+        let near_left = i > 0 && start - runs[i - 1].1 <= CLUSTER;
+        let near_right = runs.get(i + 1).is_some_and(|n| n.0 - end <= CLUSTER);
+        if end - start > LINE || near_left || near_right {
+            for p in &mut pixels[start..end] {
+                p[..3].copy_from_slice(&bg);
+            }
+        }
+    }
+}
+
+/// Smooth background grain along the sample row. Small variations in column
+/// medians become vertical stripes when stretched across the bar. Average
+/// neighbouring pixels only up to the nearest distinct edge, preserving
+/// dividers. Two wide passes remove residual bands made visible by HDR
+/// brightness adjustments near black.
+pub fn smooth_grain(px: &mut [u8]) {
+    const RADIUS: usize = 32;
+    /// Summed B+G+R difference still counted as the same surface.
+    const NEAR: i32 = 24;
+    let near = |a: &[u8; 4], b: &[u8; 4]| {
+        (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum::<i32>() <= NEAR
+    };
+    for _ in 0..2 {
+        let src: Vec<[u8; 4]> = px.as_chunks::<4>().0.to_vec();
+        let out = px.as_chunks_mut::<4>().0;
+        for (x, p) in out.iter_mut().enumerate() {
+            let me = &src[x];
+            let mut lo = x;
+            while lo > 0 && x - lo < RADIUS && near(&src[lo - 1], me) {
+                lo -= 1;
+            }
+            let mut hi = x;
+            while hi + 1 < src.len() && hi - x < RADIUS && near(&src[hi + 1], me) {
+                hi += 1;
+            }
+            let n = (hi - lo + 1) as u32;
+            let mut sum = [0u32; 3];
+            for q in &src[lo..=hi] {
+                for i in 0..3 {
+                    sum[i] += q[i] as u32;
+                }
+            }
+            for i in 0..3 {
+                p[i] = ((sum[i] + n / 2) / n) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grain(len: usize, base: u8, spread: u32) -> Vec<u8> {
+        let mut seed = 12345u32;
+        let mut px = Vec::new();
+        for _ in 0..len {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            let v = base + ((seed >> 16) % spread) as u8;
+            px.extend_from_slice(&[v, v, v, 255]);
+        }
+        px
+    }
+
+    #[test]
+    fn grain_flattens_instead_of_striping() {
+        // Simulate a dark sidebar with pixel values ranging from 1 to 6.
+        let mut px = grain(1000, 1, 6);
+        smooth_grain(&mut px);
+        let values: Vec<u8> = px.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        let steps = values.windows(2).filter(|p| p[0] != p[1]).count();
+        let (lo, hi) = (values.iter().min().unwrap(), values.iter().max().unwrap());
+        // The mean (3.5) falls between two levels, the worst case: what is
+        // left is a few wide bands one level apart, not stripes.
+        assert!(hi - lo <= 1 && steps <= 12, "{lo}..{hi}, {steps} steps");
+    }
+
+    #[test]
+    fn a_thin_line_in_grain_stays_sharp() {
+        let mut px = grain(100, 10, 6);
+        px[50 * 4..50 * 4 + 3].copy_from_slice(&[60, 60, 60]);
+        smooth_grain(&mut px);
+        assert_eq!(&px[50 * 4..50 * 4 + 3], &[60, 60, 60]);
+        assert!(px[49 * 4] < 20 && px[51 * 4] < 20);
+    }
+
+    #[test]
+    fn a_divider_runs_on_into_the_bar() {
+        // A grainy sidebar, a 1 px divider at level 20 and a black pane
+        // covering most of the row.
+        let mut px = grain(40, 2, 3);
+        px.extend_from_slice(&[20, 20, 20, 255]);
+        for _ in 0..200 {
+            px.extend_from_slice(&[0, 0, 0, 255]);
+        }
+        keep_background(&mut px, Color::rgba(0, 0, 0, 255));
+        smooth_grain(&mut px);
+        assert_eq!(&px[40 * 4..40 * 4 + 3], &[20, 20, 20]);
+        // Nothing of the sidebar or the line bleeds into the black pane.
+        assert!(px[41 * 4..].as_chunks::<4>().0.iter().all(|p| p[0] == 0));
+        assert!(px[..40 * 4].as_chunks::<4>().0.iter().all(|p| p[0] == 3));
+    }
+
+    #[test]
+    fn an_edge_stays_sharp() {
+        let mut px = Vec::new();
+        for i in 0..40 {
+            let v = if i < 20 { 20 } else { 60 };
+            px.extend_from_slice(&[v, v, v, 255]);
+        }
+        smooth_grain(&mut px);
+        assert_eq!(px[19 * 4], 20);
+        assert_eq!(px[20 * 4], 60);
+    }
+
+    #[test]
+    fn a_tab_in_the_row_becomes_background() {
+        // 100 dark brown pixels with a 20-pixel pink tab in the middle.
+        let mut px = Vec::new();
+        for i in 0..100 {
+            let (r, g, b) = if (40..60).contains(&i) {
+                (250, 190, 180)
+            } else {
+                (42, 28, 28)
+            };
+            px.extend_from_slice(&[b, g, r, 255]);
+        }
+        keep_background(&mut px, Color::rgba(42, 28, 28, 255));
+        for p in px.as_chunks::<4>().0 {
+            assert_eq!((p[2], p[1], p[0]), (42, 28, 28));
+        }
+    }
+
+    #[test]
+    fn text_against_the_bar_does_not_streak() {
+        // PowerPoint's presenter view: its toolbar's text reaches the row,
+        // thin stems a few pixels apart, beside a lone divider.
+        let mut px = Vec::new();
+        for i in 0..200 {
+            let stem = (20..60).contains(&i) && i % 5 == 0;
+            let v = if stem || i == 150 { 200 } else { 30 };
+            px.extend_from_slice(&[v, v, v, 255]);
+        }
+        keep_background(&mut px, Color::rgba(30, 30, 30, 255));
+        for i in 20..60 {
+            assert_eq!(px[i * 4], 30, "stem at {i}");
+        }
+        assert_eq!(px[150 * 4], 200, "the divider stays");
+    }
+
+    #[test]
+    fn gentle_gradients_survive() {
+        let mut px = Vec::new();
+        for i in 0..100u8 {
+            px.extend_from_slice(&[30 + i / 10, 30, 30, 255]);
+        }
+        keep_background(&mut px, Color::rgba(30, 30, 35, 255));
+        assert!(px[99 * 4] > px[0]);
+    }
+}

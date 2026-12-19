@@ -1,0 +1,15 @@
+/target
+*.pdb
+
+# Local settings, logs and desktop captures
+/config.toml
+/state.toml
+*.log
+/logs/
+/.cef-dev-tools-size.vdf
+/.superpowers/
+.env
+.env.*
+!.env.example
+/docs/screenshots/control-center.png
+/docs/screenshots/control-center-sound.png

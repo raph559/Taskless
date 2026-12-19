@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  .opt { margin: 0 0 26px; }
+  .opt h3 { margin: 0 0 4px; font-size: 15px; }
+  .opt p { margin: 0 0 10px; font-size: 13px; color: var(--muted-foreground); line-height: 1.45; }
+  .screen { position: relative; width: 100%; aspect-ratio: 16/9; border-radius: var(--radius); overflow: hidden;
+    background: linear-gradient(180deg,#27355f 0%,#5b4f86 34%,#e58a6b 52%,#3a3f63 53%,#1e2745 100%); perspective: 900px; }
+  .ridge { position:absolute; left:0; right:0; top:42%; height:16%;
+    background: linear-gradient(160deg,transparent 30%,#2b3150 31%,#2b3150 100%);
+    clip-path: polygon(0 100%,8% 55%,15% 70%,26% 20%,36% 62%,48% 38%,58% 66%,70% 28%,82% 60%,92% 40%,100% 70%,100% 100%); }
+  .bar { position:absolute; top:0; left:0; right:0; height:16px; background:rgba(18,20,30,.45); }
+  .dock { position:absolute; bottom:8px; left:50%; transform:translateX(-50%); width:52%; height:30px; border-radius:11px;
+    background:rgba(140,140,150,.22); box-shadow: inset 0 0 0 1px rgba(255,255,255,.25); }
+  .dim { position:absolute; inset:0; background:rgba(8,10,20,.0); backdrop-filter: blur(0px); transition: all .22s ease; }
+  .on .dim { background:rgba(8,10,20,.28); backdrop-filter: blur(3px); }
+  .glass { background: rgba(150,150,165,.26); backdrop-filter: blur(18px) saturate(1.4);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.28), inset 0 1px 0 rgba(255,255,255,.45), 0 18px 40px rgba(0,0,0,.35); }
+  /* window stills */
+  .win { position:relative; border-radius:7px; overflow:hidden; background:#1d1f27; box-shadow:0 6px 16px rgba(0,0,0,.35); }
+  .win .tb { height:14%; background:var(--c); opacity:.95; }
+  .win .ln { position:absolute; left:10%; height:5%; border-radius:3px; background:rgba(255,255,255,.16); }
+  .win.light { background:#eef0f4; } .win.light .ln { background:rgba(0,0,0,.12); }
+  .ico { border-radius:22%; display:flex; align-items:center; justify-content:center; color:#fff; font-weight:700;
+    background: var(--c); box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 2px 6px rgba(0,0,0,.3); font-family: var(--font-sans); }
+  .cap { position:absolute; left:50%; transform:translateX(-50%); padding:4px 12px; border-radius:99px; color:#fff;
+    font-size:12px; white-space:nowrap; font-weight:500; }
+
+  /* A: cards */
+  .A .panel { position:absolute; left:50%; top:50%; transform:translate(-50%,-56%) scale(.94); opacity:0;
+    border-radius:20px; padding:16px; display:flex; gap:14px; transition: transform .26s cubic-bezier(.2,1.25,.4,1), opacity .18s ease; }
+  .A.on .panel { transform:translate(-50%,-56%) scale(1); opacity:1; }
+  .A .card { position:relative; width:92px; transition: transform .28s cubic-bezier(.2,1.4,.4,1); }
+  .A .card .win { width:92px; height:58px; }
+  .A .card .ico { position:absolute; width:24px; height:24px; left:50%; bottom:-10px; transform:translateX(-50%); font-size:12px; }
+  .A .card.sel { transform: translateY(-4px) scale(1.06); }
+  .A .ring { position:absolute; top:10px; width:104px; height:70px; border-radius:11px; box-shadow: 0 0 0 2px rgba(255,255,255,.9), 0 0 18px rgba(120,170,255,.55);
+    background: rgba(255,255,255,.12); transition: left .3s cubic-bezier(.25,1.3,.4,1); }
+  .A .cap { bottom:-36px; }
+
+  /* B: icons */
+  .B .panel { position:absolute; left:50%; top:50%; transform:translate(-50%,-60%) scale(.92); opacity:0;
+    border-radius:24px; padding:14px 16px; display:flex; gap:10px; transition: transform .24s cubic-bezier(.2,1.3,.4,1), opacity .16s ease; }
+  .B.on .panel { transform:translate(-50%,-60%) scale(1); opacity:1; }
+  .B .slot { position:relative; width:58px; height:58px; display:flex; align-items:center; justify-content:center; z-index:1; }
+  .B .slot .ico { width:46px; height:46px; font-size:20px; transition: transform .25s cubic-bezier(.2,1.4,.4,1); }
+  .B .slot.sel .ico { transform: scale(1.1); }
+  .B .dots { position:absolute; bottom:-5px; display:flex; gap:3px; } .B .dots i { width:4px; height:4px; border-radius:50%; background:rgba(255,255,255,.8); }
+  .B .hl { position:absolute; top:14px; width:58px; height:58px; border-radius:15px; background:rgba(255,255,255,.22);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.35); transition: left .28s cubic-bezier(.25,1.3,.4,1); }
+  .B .cap { bottom:-34px; }
+
+  /* C: stage */
+  .C .stage { position:absolute; inset:0; transform-style:preserve-3d; opacity:0; transition: opacity .2s ease; }
+  .C.on .stage { opacity:1; }
+  .C .item { position:absolute; left:50%; top:46%; width:200px; transition: transform .38s cubic-bezier(.22,1.15,.36,1), opacity .3s ease, filter .3s; }
+  .C .item .win { width:200px; height:124px; border-radius:10px; }
+  .C .item .ico { position:absolute; width:30px; height:30px; left:50%; bottom:-14px; transform:translateX(-50%); font-size:14px; }
+  .C .cap { bottom:-40px; opacity:0; transition: opacity .2s; } .C .item.sel .cap { opacity:1; }
+
+  .tag { position:absolute; top:22px; right:10px; font-size:10px; color:rgba(255,255,255,.75); background:rgba(0,0,0,.25); padding:2px 7px; border-radius:99px; font-family: var(--font-mono); }
+</style></head>
+<body>
+<div class="opt">
+  <h3>A · Cartes en verre</h3>
+  <p>Un panneau de verre au centre. Chaque fenêtre y est une carte, le même style que les aperçus du dock, avec l'icône de l'app en dessous. Un anneau lumineux glisse d'une carte à l'autre avec un petit rebond. Le titre s'affiche dans une capsule.</p>
+  <div class="screen A" id="A"><div class="ridge"></div><div class="bar"></div><div class="dock"></div><div class="dim"></div>
+    <div class="panel glass"><div class="ring"></div></div><span class="tag"></span></div>
+</div>
+<div class="opt">
+  <h3>B · Icônes, façon macOS</h3>
+  <p>Une capsule compacte d'icônes. Une seule par app, avec des points s'il y a plusieurs fenêtres. Une pastille glisse dessous. C'est très rapide à lire, mais on ne voit pas le contenu des fenêtres.</p>
+  <div class="screen B" id="B"><div class="ridge"></div><div class="bar"></div><div class="dock"></div><div class="dim"></div>
+    <div class="panel glass"><div class="hl"></div></div><span class="tag"></span></div>
+</div>
+<div class="opt">
+  <h3>C · Scène en carrousel</h3>
+  <p>Le fond se floute. La fenêtre choisie est grande au centre, les autres s'éloignent en perspective sur les côtés, et tout le carrousel glisse à chaque Tab. C'est le plus spectaculaire et le plus « animé ».</p>
+  <div class="screen C" id="C"><div class="ridge"></div><div class="bar"></div><div class="dock"></div><div class="dim"></div>
+    <div class="stage"></div><span class="tag"></span></div>
+</div>
+<script>
+const apps = [
+  {n:'Opera — Taskless · GitHub', s:'O', c:'#e0303b', w:'#2a2c35'},
+  {n:'Visual Studio Code', s:'⟨⟩', c:'#1f7ad6', w:'#1e1e1e'},
+  {n:'Discord', s:'D', c:'#5865f2', w:'#313338', g:2},
+  {n:'Explorateur de fichiers', s:'▤', c:'#e8b234', light:1},
+  {n:'Spotify', s:'♪', c:'#1db954', w:'#121212'},
+  {n:'Steam', s:'S', c:'#2a475e', w:'#1b2838'},
+];
+function still(a){ const lines=[[22,62],[34,48],[46,70],[58,40],[70,55]].map(([t,w])=>`<div class="ln" style="top:${t}%;width:${w}%"></div>`).join('');
+  return `<div class="win${a.light?' light':''}" style="--c:${a.c};${a.light?'':'background:'+a.w}"><div class="tb"></div>${lines}</div>`; }
+function ico(a){ return `<div class="ico" style="--c:${a.c}">${a.s}</div>`; }
+
+// A
+const A=document.getElementById('A'), Ap=A.querySelector('.panel'), Ar=Ap.querySelector('.ring');
+apps.slice(0,5).forEach(a=>Ap.insertAdjacentHTML('beforeend',`<div class="card">${still(a)}${ico(a)}</div>`));
+Ap.insertAdjacentHTML('beforeend','<div class="cap glass"></div>');
+function setA(i){ const cs=Ap.querySelectorAll('.card'); cs.forEach((c,k)=>c.classList.toggle('sel',k===i));
+  Ar.style.left=(16+i*106-6)+'px'; Ap.querySelector('.cap').textContent=apps[i].n; }
+// B
+const B=document.getElementById('B'), Bp=B.querySelector('.panel'), Bh=Bp.querySelector('.hl');
+apps.forEach(a=>Bp.insertAdjacentHTML('beforeend',`<div class="slot">${ico(a)}${a.g?'<div class="dots"><i></i><i></i></div>':''}</div>`));
+Bp.insertAdjacentHTML('beforeend','<div class="cap glass"></div>');
+function setB(i){ Bp.querySelectorAll('.slot').forEach((s,k)=>s.classList.toggle('sel',k===i)); Bh.style.left=(16+i*68)+'px'; Bp.querySelector('.cap').textContent=apps[i].n; }
+// C
+const C=document.getElementById('C'), Cs=C.querySelector('.stage');
+apps.forEach(a=>Cs.insertAdjacentHTML('beforeend',`<div class="item">${still(a)}${ico(a)}<div class="cap glass">${a.n}</div></div>`));
+function setC(i){ Cs.querySelectorAll('.item').forEach((it,k)=>{ const d=k-i, ad=Math.abs(d);
+  const x=d*150 - (d? Math.sign(d)*20:0), s= d?0.66:1, ry= d? -Math.sign(d)*32:0, z= -ad*60;
+  it.style.transform=`translate(-50%,-50%) translateX(${x}px) translateZ(${z}px) rotateY(${ry}deg) scale(${s})`;
+  it.style.opacity= ad>2?0:(ad?0.85:1); it.style.filter= ad? 'brightness(.8)':'none'; it.style.zIndex=10-ad; it.classList.toggle('sel',!d); }); }
+
+const setters={A:setA,B:setB,C:setC};
+for (const id of ['A','B','C']) { setters[id](1); }
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function loop(el,set){ const tag=el.querySelector('.tag');
+  for(;;){ tag.textContent='Alt+Tab'; set(1); el.classList.add('on'); await sleep(520);
+    for(let i=2;i<=3;i++){ tag.textContent='Tab'; set(i); await sleep(520); }
+    tag.textContent='Shift+Tab'; set(2); await sleep(620);
+    tag.textContent='Alt relâché'; el.classList.remove('on'); await sleep(1300); } }
+loop(A,setA); setTimeout(()=>loop(B,setB),180); setTimeout(()=>loop(C,setC),360);
+</script>
+</body></html>

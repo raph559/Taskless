@@ -1,0 +1,201 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="start" viewBox="0 0 64 64">
+    <defs>
+      <linearGradient id="folder-back" x2="0" y2="1">
+        <stop stop-color="#ffce36"/>
+        <stop offset=".36" stop-color="#e4810d"/>
+        <stop offset="1" stop-color="#ca5800"/>
+      </linearGradient>
+      <linearGradient id="folder-paper" x2=".8" y2=".6">
+        <stop stop-color="#8ae6ff"/>
+        <stop offset="1" stop-color="#0782eb"/>
+      </linearGradient>
+      <linearGradient id="folder-flap" x2=".12" y2="1">
+        <stop stop-color="#fff19d"/>
+        <stop offset=".42" stop-color="#ffda54"/>
+        <stop offset="1" stop-color="#ffae16"/>
+      </linearGradient>
+    </defs>
+    <path d="M3 14Q3 8 9 8H23C28 8 28 14 33 14H55Q61 14 61 20V50Q61 56 55 56H9Q3 56 3 50Z" fill="url(#folder-back)"/>
+    <path d="M4 13Q4.5 9 9 9H23C27 9 28 15 33 15H55" fill="none" stroke="#ffe989" stroke-width="1.5"/>
+    <rect x="7" y="16" width="50" height="33" rx="3.5" fill="url(#folder-paper)"/>
+    <rect x="7" y="20" width="50" height="27" rx="3" fill="#e1f3ff"/>
+    <path d="M3 31Q3 26 8 26H27C32 26 32 21 37 21H56Q61 21 61 26V50Q61 55 55 55H9Q3 55 3 50Z" fill="url(#folder-flap)"/>
+    <path d="M4 30Q4.5 27 8 27H27C32 27 32 22 37 22H56Q59 22 60 25" fill="none" stroke="#fff9c3" stroke-width="1.5"/>
+    <path d="M38 52Q38 49 41 49H53Q56 49 56 52V56H38Z" fill="#0576d0"/>
+    <path d="M39 51Q39 50 42 50H53" fill="none" stroke="#4fd2ff" stroke-width="1.5"/>
+  </symbol>
+
+  <symbol id="search" viewBox="0 0 64 64">
+    <defs>
+      <linearGradient id="lens-handle">
+        <stop stop-color="#7891be"/>
+        <stop offset=".3" stop-color="#fff"/>
+        <stop offset=".59" stop-color="#e3f6ff"/>
+        <stop offset="1" stop-color="#8cb7ed"/>
+      </linearGradient>
+      <linearGradient id="lens-bevel" x2=".25" y2="1">
+        <stop stop-color="#f8ffff"/>
+        <stop offset=".48" stop-color="#95ebff"/>
+        <stop offset=".82" stop-color="#439fff"/>
+        <stop offset="1" stop-color="#0965e9"/>
+      </linearGradient>
+      <radialGradient id="lens-blue" cx=".28" cy=".9" r=".95">
+        <stop stop-color="#6fffff"/>
+        <stop offset=".35" stop-color="#13c5ff"/>
+        <stop offset=".78" stop-color="#0873f6"/>
+        <stop offset="1" stop-color="#0643bf"/>
+      </radialGradient>
+    </defs>
+    <g transform="rotate(-45 26 26)">
+      <rect x="21" y="43" width="10" height="15" rx="2" fill="#1856af"/>
+      <rect x="19.5" y="49" width="13" height="24" rx="6.5" fill="#4465a2"/>
+      <rect x="19.5" y="48" width="13" height="23.5" rx="6.5" fill="url(#lens-handle)"/>
+    </g>
+    <circle cx="26" cy="27" r="23" fill="#103a9e"/>
+    <circle cx="26" cy="26" r="23" fill="url(#lens-bevel)"/>
+    <circle cx="26" cy="26" r="18" fill="url(#lens-blue)" stroke="#d7f7ff" stroke-opacity=".6"/>
+    <path d="M10 26A16 16 0 0 1 39 17Q18 19 10 32Z" fill="white" opacity=".23"/>
+    <path d="M13.5 22A13.5 13.5 0 0 1 23 13" fill="none" stroke="#f1ffff" stroke-width="3" stroke-linecap="round"/>
+    <path d="M31 40A15 15 0 0 0 40 30" fill="none" stroke="#a2fbff" stroke-width="1.5" stroke-linecap="round"/>
+  </symbol>
+
+  <symbol id="switch" viewBox="0 0 64 64">
+    <defs>
+      <linearGradient id="window-rear" x2=".25" y2="1">
+        <stop stop-color="#e9b9ff"/>
+        <stop offset=".35" stop-color="#b677ff"/>
+        <stop offset="1" stop-color="#6235c9"/>
+      </linearGradient>
+      <linearGradient id="window-sky" x2="0" y2="1">
+        <stop stop-color="#04a9ef"/>
+        <stop offset="1" stop-color="#a8ffed"/>
+      </linearGradient>
+      <linearGradient id="window-peak" x2=".7" y2=".6">
+        <stop stop-color="#0ddbd5"/>
+        <stop offset="1" stop-color="#0064e6"/>
+      </linearGradient>
+    </defs>
+    <rect x="15" y="8" width="46" height="36" rx="6" fill="#451da1"/>
+    <rect x="15" y="7" width="46" height="35.5" rx="6" fill="url(#window-rear)"/>
+    <rect x="20" y="12" width="17" height="3" rx="1.5" fill="#fcf2ff"/>
+    <circle cx="55" cy="13.5" r="1.5" fill="#fff"/>
+    <path d="M15 18H61" stroke="#6520ae" stroke-opacity=".35"/>
+    <path d="M15 19H46Q53 19 53 26V42.5H15Z" fill="#341293" opacity=".34"/>
+    <rect x="3" y="22" width="46" height="36" rx="6" fill="#1342b1"/>
+    <rect x="3" y="21" width="46" height="35.5" rx="6" fill="url(#window-sky)"/>
+    <path d="M3 30V27Q3 21 9 21H43Q49 21 49 27V30Z" fill="#e7faff"/>
+    <rect x="7" y="24" width="16" height="3" rx="1.5" fill="#43a7ff"/>
+    <circle cx="43" cy="25.5" r="1.5" fill="#2492f9"/>
+    <circle cx="15" cy="39" r="4.3" fill="#fff9b7"/>
+    <path d="M6 52L29 36Q32 34 35 36L49 45V51Q49 56.5 43 56.5H10Z" fill="url(#window-peak)"/>
+    <path d="M3 47L10 44Q14 42 19 44L43 56.5H9Q3 56.5 3 50Z" fill="#006dcf"/>
+  </symbol>
+
+  <symbol id="sound" viewBox="0 0 64 64">
+    <defs>
+      <linearGradient id="music-tile" x2=".25" y2="1">
+        <stop stop-color="#ffad6e"/>
+        <stop offset=".32" stop-color="#ff675c"/>
+        <stop offset=".74" stop-color="#fa2057"/>
+        <stop offset="1" stop-color="#d90f68"/>
+      </linearGradient>
+      <linearGradient id="music-note" x2="0" y2="1">
+        <stop stop-color="#fff"/>
+        <stop offset=".74" stop-color="#fffdfb"/>
+        <stop offset="1" stop-color="#ffe1ec"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="5" width="56" height="56" rx="15" fill="#a81c5b"/>
+    <rect x="4" y="3.5" width="56" height="56" rx="15" fill="url(#music-tile)"/>
+    <path d="M5 18Q6 4.5 20 4.5H44Q56 4.5 59 16" fill="none" stroke="#ffe3c3" stroke-width="1.5" opacity=".53"/>
+    <path d="M23 20Q23 17 26 16.4L46 12Q49 11.4 49 14.5V40Q49 47.8 40.3 47.8C32 47.8 32.6 38.3 40.2 37L43 36.4Q44 36.2 44 35V23.5L28 27V44Q28 52 19.3 52C11 52 11.6 42.6 19.2 41.2L22 40.6Q23 40.4 23 39.2Z" fill="url(#music-note)" stroke="#b10b4e" stroke-opacity=".22" stroke-width="1.5" paint-order="stroke"/>
+  </symbol>
+
+  <symbol id="displays" viewBox="0 0 64 64">
+    <defs>
+      <linearGradient id="monitor-stand" x2="0" y2="1">
+        <stop stop-color="#384256"/>
+        <stop offset=".6" stop-color="#c1cde1"/>
+        <stop offset="1" stop-color="#f3fbff"/>
+      </linearGradient>
+      <linearGradient id="monitor-bezel" x2=".1" y2="1">
+        <stop stop-color="#545767"/>
+        <stop offset=".35" stop-color="#2a2a3a"/>
+        <stop offset="1" stop-color="#121422"/>
+      </linearGradient>
+      <linearGradient id="monitor-sky" x2="0" y2="1">
+        <stop stop-color="#372592"/>
+        <stop offset=".36" stop-color="#964caf"/>
+        <stop offset=".6" stop-color="#ff8d72"/>
+        <stop offset=".71" stop-color="#ffc976"/>
+        <stop offset=".72" stop-color="#ff9663"/>
+        <stop offset="1" stop-color="#6948bc"/>
+      </linearGradient>
+    </defs>
+    <rect x="17" y="55" width="30" height="3" rx="1.5" fill="#72849a"/>
+    <path d="M25 46H39L40 53Q40 54 46 55V56H18V55Q24 54 24 53Z" fill="url(#monitor-stand)"/>
+    <rect x="2" y="7" width="60" height="42" rx="5" fill="url(#monitor-bezel)" stroke="#c3d2ee" stroke-width=".8"/>
+    <rect x="5" y="10" width="54" height="35" rx="2" fill="url(#monitor-sky)"/>
+    <circle cx="32" cy="28" r="6.5" fill="#ffef9f"/>
+    <path d="M29 36H36L33 37H29ZM27 39H35L32 40H26Z" fill="#ffda82"/>
+    <path d="M5 28L14 32L19 31L27 35L19 37H5ZM59 25L47 31L45 30L34 35H59Z" fill="#78377e"/>
+    <path d="M5 33L17 37L21 37L29 42L35 41L41 38L46 38L59 31V43Q59 45 57 45H7Q5 45 5 43Z" fill="#292459"/>
+  </symbol>
+
+  <symbol id="settings" viewBox="0 0 64 64">
+    <defs>
+      <linearGradient id="gear-steel" x2=".18" y2="1">
+        <stop stop-color="#eef6ff"/>
+        <stop offset=".35" stop-color="#c0cbda"/>
+        <stop offset=".7" stop-color="#98a7be"/>
+        <stop offset="1" stop-color="#718298"/>
+      </linearGradient>
+      <linearGradient id="gear-edge" x2="0" y2="1">
+        <stop stop-color="#fff"/>
+        <stop offset=".45" stop-color="#98a5b8"/>
+        <stop offset="1" stop-color="#485871"/>
+      </linearGradient>
+      <linearGradient id="gear-inner" x2=".1" y2="1">
+        <stop stop-color="#47536b"/>
+        <stop offset="1" stop-color="#e6f3ff"/>
+      </linearGradient>
+      <linearGradient id="gear-blue" x2=".1" y2="1">
+        <stop stop-color="#64d8ff"/>
+        <stop offset=".55" stop-color="#138aff"/>
+        <stop offset="1" stop-color="#005ad8"/>
+      </linearGradient>
+    </defs>
+    <path fill="url(#gear-steel)" stroke="url(#gear-edge)" stroke-width="1.3" d="
+      M25.5 9.4L26.6 5.1Q27 3 29.3 3H34.7Q37 3 37.4 5.1L38.5 9.4C38.9 11 42 12.3 43.4 11.4
+      L47.2 9.2Q49 8 50.6 9.6L54.4 13.4Q56 15 54.8 16.8L52.6 20.6C51.7 22 53 25.1 54.6 25.5
+      L58.9 26.6Q61 27 61 29.3V34.7Q61 37 58.9 37.4L54.6 38.5C53 38.9 51.8 42 52.6 43.4
+      L54.8 47.2Q56 49 54.4 50.6L50.6 54.4Q49 56 47.2 54.8L43.4 52.6C42 51.7 38.9 53 38.5 54.6
+      L37.4 58.9Q37 61 34.7 61H29.3Q27 61 26.6 58.9L25.5 54.6C25.1 53 22 51.8 20.6 52.6
+      L16.8 54.8Q15 56 13.4 54.4L9.6 50.6Q8 49 9.2 47.2L11.4 43.4C12.3 42 11 38.9 9.4 38.5
+      L5.1 37.4Q3 37 3 34.7V29.3Q3 27 5.1 26.6L9.4 25.5C11 25.1 12.2 22 11.4 20.6
+      L9.2 16.8Q8 15 9.6 13.4L13.4 9.6Q15 8 16.8 9.2L20.6 11.4C22 12.3 25.1 11 25.5 9.4Z"/>
+    <circle cx="32" cy="32" r="16" fill="url(#gear-inner)"/>
+    <circle cx="32" cy="32" r="13" fill="url(#gear-blue)" stroke="#144997" stroke-width="1.6"/>
+    <path d="M21 31A11.2 11.2 0 0 1 42 27Q31 26 21 33Z" fill="#c6f4ff" opacity=".42"/>
+  </symbol>
+  <symbol id="control" viewBox="0 0 64 64">
+    <defs>
+      <linearGradient id="tide" x1=".2" y1="0" x2=".6" y2="1">
+        <stop stop-color="#57ebeb"/>
+        <stop offset=".48" stop-color="#14bcbf"/>
+        <stop offset="1" stop-color="#00828d"/>
+      </linearGradient>
+      <linearGradient id="pearl" x1=".4" y1="0" x2=".6" y2="1">
+        <stop stop-color="#fff"/><stop offset="1" stop-color="#dcf4fa"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="56" height="57" rx="14" fill="#087280"/>
+    <rect x="4" y="3" width="56" height="56" rx="14" fill="url(#tide)"/>
+    <path d="M5 17Q5 4 18 4H46Q59 4 59 17" fill="none" stroke="#a9ffff" stroke-width="1.5"/>
+    <rect x="12" y="15" width="40" height="14" rx="7" fill="#006275"/>
+    <rect x="12" y="34" width="40" height="14" rx="7" fill="url(#pearl)"/>
+    <circle cx="19" cy="22" r="5.6" fill="url(#pearl)"/>
+    <circle cx="45" cy="41" r="5.6" fill="#006878"/>
+  </symbol>
+</svg>

@@ -1,0 +1,228 @@
+.tad-demo {
+  container-type: inline-size;
+  color: #f7f8fb; color-scheme: dark;
+  font: 14px/1.3 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+  --tad-muted: #c5cbd6;
+  --tad-line: #ffffff24;
+  --tad-target: 38px;
+}
+.tad-demo button { font: inherit; color: inherit; cursor: pointer; border: 0; padding: 0; background: none }
+.tad-demo :is(button,input,select):focus-visible { outline: 2px solid #9ed5ff; outline-offset: 1px }
+.tad-demo .tad-icon {
+  display: block; width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor;
+  stroke-linejoin: round; stroke-linecap: round; stroke-width: 1.75;
+}
+.tad-demo small { font-size: 12px; color: var(--tad-muted) }
+.tad-demo strong { font-weight: 600 }
+.tad-heading, .tad-device, .tad-device span, .tad-level, .tad-app, .tad-mute, .tad-radios > div,
+.tad-expand, .tad-connections button, .tad-song, .tad-transport, .tad-scrub {
+  display: flex; align-items: center;
+}
+.tad-heading { min-height: 30px; gap: 8px; flex-wrap: wrap }
+.tad-heading output { color: var(--tad-muted); font-size: 12px; font-variant-numeric: tabular-nums }
+.tad-device {
+  position: relative; margin-left: auto; padding: 6px 10px; background: #ffffff1a;
+  gap: 8px; border-radius: 20px; font-size: 13px;
+}
+.tad-device:hover { background: #ffffff2e }
+.tad-device:focus-within { outline: 2px solid #9ed5ff }
+.tad-device span { gap: 6px }
+.tad-device .tad-icon, .tad-demo .tad-expand .tad-icon { width: 15px; height: 15px }
+.tad-device select {
+  appearance: none; position: absolute; inset: -4px 0; width: 100%; height: calc(100% + 8px);
+  opacity: 0; cursor: pointer; font-size: 16px;
+}
+.tad-demo input[type=range] {
+  --tad-level: calc(var(--tad-amount) * 100%);
+  appearance: none; padding: 0; margin: 0; border: 0; min-width: 0; flex: 1;
+  height: var(--tad-target); cursor: pointer; border-radius: 7px;
+  background: linear-gradient(to right,#ffffffbf var(--tad-level),#ffffff36 var(--tad-level)) center/100% 5px no-repeat;
+}
+.tad-demo input[type=range]::-webkit-slider-thumb {
+  appearance: none; background: white; border-radius: 50%; width: 16px; height: 16px;
+  box-shadow: 0 1px 3px #0005;
+}
+.tad-demo input[type=range]::-moz-range-thumb {
+  border: 0; background: white; border-radius: 50%; width: 16px; height: 16px;
+  box-shadow: 0 1px 3px #0005;
+}
+.tad-level { position: relative; isolation: isolate; margin: 4px 0 }
+.tad-level::before, .tad-level::after {
+  content: ""; position: absolute; z-index: -1; height: 31px; border-radius: 20px;
+}
+.tad-level::before { width: 100%; background: #ffffff29 }
+.tad-level::after {
+  width: calc(40px + (100% - 40px) * var(--tad-amount, 0));
+  background: #c7c9d1;
+}
+.tad-brightness .tad-level::after { background: #f2f4fb }
+.tad-level > .tad-icon { margin-inline: 10px }
+.tad-level > .tad-icon, .tad-level .tad-mute { color: #303342 }
+.tad-level .tad-mute { justify-content: center; width: 40px; height: var(--tad-target); border-radius: 50% }
+.tad-demo .tad-level input { background: none; border-radius: 20px }
+.tad-level:has(input:focus-visible) { outline: 2px solid #9ed5ff; border-radius: 20px }
+.tad-demo .tad-level input:focus-visible { outline: none }
+.tad-demo .tad-level input::-webkit-slider-thumb { width: 1px; opacity: 0 }
+.tad-demo .tad-level input::-moz-range-thumb { width: 1px; opacity: 0 }
+.tad-apps, .tad-brightness, .tad-control + .tad-sound { border-top: 1px solid var(--tad-line); padding-top: 7px; margin-top: 7px }
+.tad-app { gap: 10px }
+.tad-app .tad-mute { flex: 0 0 43%; gap: 9px; height: var(--tad-target); border-radius: 7px; text-align: left }
+.tad-app .tad-mute span { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px }
+.tad-app .tad-mute .tad-icon { width: 17px; height: 17px }
+.tad-app:nth-child(1) span { background: linear-gradient(150deg,#10cbce,#0066dc); border-radius: 50% }
+.tad-app:nth-child(2) span { background: linear-gradient(155deg,#ff8079,#e40045) }
+.tad-app:nth-child(3) span { background: #636b7b }
+.tad-app .tad-mute:hover { background: #ffffff14 }
+.tad-app .tad-mute[aria-pressed=true] { color: var(--tad-muted) }
+.tad-app .tad-mute[aria-pressed=true] span { background: #ffffff19 }
+
+.tad-radios { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px }
+.tad-radios > div { gap: 4px }
+.tad-radios .tad-toggle {
+  flex: none; border-radius: 50%; width: 40px; height: 40px; display: grid; place-items: center;
+  background: #ffffff26; transition: background-color .18s, transform .18s;
+}
+.tad-radios .tad-toggle[aria-pressed=true] { background: #3385fc }
+.tad-radios .tad-toggle:hover { filter: brightness(1.13) }
+.tad-radios .tad-toggle:active { transform: scale(.92) }
+.tad-radios .tad-expand {
+  min-width: 0; flex: 1; justify-content: space-between; padding-inline: 5px;
+  border-radius: 8px; min-height: 44px; text-align: left;
+}
+.tad-expand:disabled { cursor: default }
+.tad-expand span { min-width: 0 }
+.tad-expand small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.tad-expand .tad-icon { transform: rotate(-90deg); transition: transform .22s; color: var(--tad-muted) }
+.tad-expand:disabled .tad-icon { visibility: hidden }
+.tad-expand[aria-expanded=true] .tad-icon { transform: none }
+.tad-connections { margin-top: 6px; border-top: 1px solid var(--tad-line); animation: tad-unfold .23s ease-out }
+@keyframes tad-unfold { from { opacity: 0; transform: translateY(-5px) } }
+.tad-connections small { display: block; margin: 7px 4px 3px }
+.tad-connections button { gap: 9px; width: 100%; height: var(--tad-target); padding-inline: 8px; border-radius: 9px }
+.tad-connections button[aria-pressed=true] { background: #ffffff19 }
+.tad-connections button:hover, .tad-expand:enabled:hover { background: #ffffff21 }
+.tad-connections .tad-icon { width: 17px; height: 17px }
+.tad-connections .tad-icon:nth-of-type(2) { margin-left: auto }
+.tad-brightness .tad-heading { min-height: 23px }
+
+/* The record sleeve and its background change independently, like the native player. */
+.tad-player {
+  isolation: isolate; position: relative; overflow: hidden; margin-top: 10px; padding: 12px 14px 9px;
+  border-radius: 17px; background: #1c1d26; box-shadow: inset 0 0 0 1px #ffffff26;
+}
+.tad-records { height: 58px }
+.tad-record { pointer-events: none }
+.tad-record::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; opacity: 0; transition: opacity .34s;
+}
+.tad-record[aria-hidden=false]::before { opacity: 1 }
+.tad-song {
+  position: absolute; gap: 12px; opacity: 0; transform-origin: 29px center;
+  transform: scale(.78); transition: opacity .2s, transform .2s ease-in;
+}
+.tad-record[aria-hidden=false] .tad-song {
+  opacity: 1; transform: scale(1);
+  transition: opacity .28s .07s, transform .32s cubic-bezier(.15,.83,.26,1) .07s;
+}
+.tad-song :is(strong,span,small) { display: block }
+.tad-song strong { font-size: 16px; font-weight: 650 }
+.tad-song span { font-size: 13px; margin: 2px 0; color: #fff }
+.tad-song small { color: #ffffffce }
+.tad-cover {
+  position: relative; overflow: hidden; width: 58px; height: 58px; border-radius: 10px;
+  box-shadow: 0 3px 8px #0003, inset 0 0 0 1px #ffffff29;
+}
+.tad-cover::before, .tad-cover::after, .tad-cover i { content: ""; position: absolute }
+.tad-sunset::before { background: linear-gradient(120deg,#ad5134,#76364d 43%,#37213f) }
+.tad-sunset .tad-cover { background: linear-gradient(163deg,#602c75,#ff855d 53%,#231440 91%) }
+.tad-sunset .tad-cover::before { background: #ffdf85; width: 25px; height: 25px; border-radius: 50%; left: 16px; top: 10px }
+.tad-sunset .tad-cover::after {
+  inset: 33px 6px 0; height: 2px; background: #ffe4ab;
+  box-shadow: 0 4px 0 #ffca8a, 0 8px 0 #ffaa7a, 0 12px 0 #ffae83, 0 16px 0 #e29482;
+  clip-path: polygon(0 0,100% 0,52% 21px,48% 21px);
+}
+.tad-ferry::before { background: linear-gradient(125deg,#2c617e,#313e78 45%,#221930) }
+.tad-ferry .tad-cover { background: linear-gradient(#101743,#7f8ed6 60%,#305991 61%,#0a1c4d) }
+.tad-ferry .tad-cover::before {
+  width: 16px; height: 16px; left: 31px; top: 5px; border-radius: 50%;
+  box-shadow: -4px 3px #ffefd1, -22px 4px 0 -7px white, -12px 14px 0 -7px white, 7px 14px 0 -7px white;
+}
+.tad-ferry .tad-cover::after { inset: 33px 8px 16px; background: #16183b; clip-path: polygon(0 12%,67% 12%,100% 0,82% 100%,10% 100%) }
+.tad-ferry i { left: 16px; top: 28px; width: 20px; height: 7px; background: repeating-linear-gradient(90deg,#181c40 0 2px,#ffd898 2px 5px); border-block: 2px solid #181c40 }
+.tad-shore::before { background: linear-gradient(120deg,#187c76,#15545e 48%,#232c45) }
+.tad-shore .tad-cover { background: linear-gradient(#56becb,#fdedc5 65%,#68d2cc 66%,#166788) }
+.tad-shore .tad-cover::before { inset: 14px 0 20px; background: #357677; clip-path: polygon(0 45%,25% 60%,53% 0,68% 41%,100% 31%,100% 100%,0 100%) }
+.tad-shore .tad-cover::after { inset: 0; background: #0e4547; clip-path: polygon(0 39%,41% 65%,23% 70%,0 70%,0 100%,100% 100%,100% 51%,62% 70%,81% 75%,0 99%) }
+.tad-shore i { width: 12px; height: 12px; top: 9px; left: 9px; border-radius: 50%; background: #ffefae }
+.tad-pulse {
+  display: flex; position: absolute; top: 28px; right: 19px; gap: 3px;
+  align-items: center; opacity: 0; transition: opacity .2s;
+}
+.tad-pulse i { width: 3px; height: 24px; background: #ffffffc9; border-radius: 2px }
+.tad-pulse i:nth-child(even) { height: 16px }
+.tad-pulse i:first-child, .tad-pulse i:last-child { height: 11px }
+.tad-player:has([data-playing=true]) .tad-pulse { opacity: 1 }
+.tad-player:has([data-playing=true]) .tad-pulse i {
+  animation: tad-beat .39s ease-in-out var(--tad-beat-offset, 0s) infinite alternate;
+}
+.tad-pulse i:nth-child(2n) { --tad-beat-offset: -.24s }
+.tad-pulse i:nth-child(3n) { --tad-beat-offset: -.37s }
+.tad-pulse i:last-child { --tad-beat-offset: -.1s }
+@keyframes tad-beat { from { transform: scaleY(.26) } to { transform: scaleY(1) } }
+.tad-scrub {
+  position: relative; height: 37px; align-items: end; justify-content: space-between;
+  font-size: 12px; font-variant-numeric: tabular-nums; color: #ffffffe8;
+}
+.tad-demo .tad-scrub input {
+  position: absolute; inset: 0; width: 100%; height: 100%; background-position: left 12px;
+  background-size: 100% 4px;
+}
+.tad-demo .tad-scrub input::-webkit-slider-thumb { margin-top: -9px; height: 10px; width: 10px; opacity: 0 }
+.tad-demo .tad-scrub input::-moz-range-thumb { transform: translateY(-4px); height: 10px; width: 10px; opacity: 0 }
+.tad-demo .tad-scrub input:is(:hover,:focus-visible)::-webkit-slider-thumb { opacity: 1 }
+.tad-demo .tad-scrub input:is(:hover,:focus-visible)::-moz-range-thumb { opacity: 1 }
+.tad-transport { justify-content: center; gap: 15px; margin-top: 2px }
+.tad-transport button {
+  display: grid; place-items: center; height: 44px; width: 44px; border-radius: 50%;
+  transition: background-color .16s, transform .16s;
+}
+.tad-transport .tad-icon { width: 22px; height: 22px; stroke-width: 1.45 }
+.tad-transport button:hover { background: #ffffff21 }
+.tad-transport button:active { transform: scale(.88) }
+.tad-transport .tad-play { background: #ffffffde; color: #20212b }
+.tad-transport .tad-play:hover { background: white }
+@container (max-width: 300px) {
+  .tad-demo .tad-radios { gap: 6px }
+  .tad-radios > div { gap: 0 }
+  .tad-radios .tad-expand { font-size: 12px; padding-inline: 3px 0 }
+  .tad-radios .tad-expand .tad-icon { width: 11px }
+  .tad-device, .tad-app .tad-mute { font-size: 12px }
+  .tad-app .tad-mute { gap: 6px }
+  .tad-device { gap: 4px; padding-inline: 7px }
+  .tad-transport { gap: 10px }
+}
+@media (pointer: coarse) {
+  .tad-demo { --tad-target: 44px }
+  .tad-radios .tad-toggle { width: 44px; height: 44px }
+  .tad-device select { inset-block: -7px; height: calc(100% + 14px) }
+  .tad-scrub { height: 44px }
+  .tad-demo .tad-scrub input { background-position: left 15px }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tad-demo *, .tad-demo *::before { animation: none !important; transition: none !important }
+}
+@media (forced-colors: active) {
+  .tad-level::before,.tad-level::after { display: none }
+  .tad-demo input[type=range] {
+    forced-color-adjust: none;
+    background-image: linear-gradient(to right,Highlight var(--tad-level),CanvasText var(--tad-level));
+    background-repeat: no-repeat;
+  }
+  .tad-demo .tad-level input { background-position: center; background-size: 100% 5px }
+  .tad-demo input[type=range]::-webkit-slider-thumb {
+    background: Highlight; border: 2px solid CanvasText; width: 16px; height: 16px; opacity: 1;
+  }
+  .tad-demo input[type=range]::-moz-range-thumb {
+    background: Highlight; border: 2px solid CanvasText; width: 16px; height: 16px; opacity: 1;
+  }
+}

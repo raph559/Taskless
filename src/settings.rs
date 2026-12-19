@@ -1,0 +1,1676 @@
+//! The settings window: Taskless's dark glass, a sidebar of sections and
+//! cards of settings, each with its control. It edits the config file
+//! through the app (`Action::Write`), shows the values the app reloads
+//! (`sync`), and has sliders act while dragged (`Action::Preview`). What
+//! it shows and where comes from `settings_model`.
+//!
+//! Cards and text are drawn into two surfaces per section. Every control
+//! is made of composition shapes (antialiased by the compositor, unlike
+//! geometric clips, whose round ends came out jagged), with implicit
+//! animations: a click or a hover animates without redrawing.
+
+use crate::config::{Color, Config};
+use crate::format::Lang;
+use crate::gfx::{self, Edge, Gfx, Glass, v2, v3};
+use crate::settings_model::{
+    self as model, CARD_PAD, CARD_W, CARD_X, CHIP_GAP, CHIP_H, CHIP_W, CHIPS_LABEL_H,
+    CLOSE_BUTTON, Control, FILE_BUTTON, HEADER_H, PANE_W, PageLayout, RESET_ALL_BUTTON,
+    RESET_SIZE, SETTINGS, SIDE_ITEM_H, SIDE_ROW, SIDE_TOP, SIDE_X, SIDEBAR_W, Section, WIN_H,
+    WIN_W,
+};
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+mod screens;
+
+/// What the app should do after a message. (Short-lived: its size does
+/// not matter.)
+#[allow(clippy::large_enum_variant)]
+pub enum Action {
+    Close,
+    OpenFile,
+    /// Write this value to the file.
+    Write {
+        table: &'static str,
+        key: &'static str,
+        value: toml_edit::Value,
+    },
+    /// Apply this value without writing it (a slider being dragged).
+    Preview {
+        table: &'static str,
+        key: &'static str,
+        value: toml_edit::Value,
+    },
+    /// Write this setting's default.
+    Reset {
+        table: &'static str,
+        key: &'static str,
+    },
+    /// Write every setting of the window back to its default.
+    ResetAll,
+}
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// "Reset all" waits this long for the confirming click.
+const TIMER_CONFIRM: usize = 1;
+const CONFIRM_MS: u32 = 4000;
+
+/// A rectangle in DIPs: left, top, width, height.
+type Rect = (f32, f32, f32, f32);
+
+const TINT: Color = Color::rgba(26, 28, 36, 214);
+const CARD: Color = Color::rgba(255, 255, 255, 14);
+const CARD_EDGE: Color = Color::rgba(255, 255, 255, 18);
+const SEPARATOR: Color = Color::rgba(255, 255, 255, 20);
+const TRACK: Color = Color::rgba(0, 0, 0, 64);
+const TOGGLE_OFF: Color = Color::rgba(255, 255, 255, 46);
+const SLIDER_TRACK: Color = Color::rgba(255, 255, 255, 44);
+const CHIP_EDGE: Color = Color::rgba(255, 255, 255, 40);
+const PILL: Color = Color::rgba(255, 255, 255, 46);
+const SELECTED: Color = Color::rgba(255, 255, 255, 30);
+const HOVER: Color = Color::rgba(255, 255, 255, 18);
+const ERROR_TEXT: Color = Color::rgba(255, 140, 130, 255);
+const TOGGLE: (f32, f32) = (40.0, 24.0);
+const KNOB: f32 = 20.0;
+const THUMB: f32 = 18.0;
+const SLIDER_W: f32 = 170.0;
+const VALUE_W: f32 = 54.0;
+const SEGMENT_H: f32 = 26.0;
+/// Scroll step of one mouse wheel notch, in DIPs.
+const WHEEL_STEP: f32 = 56.0;
+const RESET_GLYPH: &str = "\u{E777}";
+
+/// Where a row's control is, in page DIPs.
+#[derive(Clone, Debug, PartialEq)]
+enum Geom {
+    Toggle(Rect),
+    Choice(Vec<Rect>),
+    /// The slider's track.
+    Slider(Rect),
+    Chips(Vec<Rect>),
+}
+
+/// What a point on the page is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    /// A toggle's row: the whole row flips it.
+    Toggle,
+    Segment(usize),
+    Slider,
+    Chip(usize),
+    Reset,
+}
+
+/// The rectangle a slider can be grabbed by.
+fn grab_rect(track: Rect) -> Rect {
+    (track.0 - THUMB, track.1 - 14.0, track.2 + 2.0 * THUMB, track.3 + 28.0)
+}
+
+/// What is under a page point: the row (index) and the part of it. Pure,
+/// for tests. `reset` tells each row's reset button, when it shows.
+fn target_at(rows: &[(f32, f32, &Geom, Option<Rect>)], px: f32, py: f32) -> Option<(usize, Target)> {
+    if !(CARD_X..CARD_X + CARD_W).contains(&px) {
+        return None;
+    }
+    let i = rows.iter().position(|(y, h, _, _)| py >= *y && py < y + h)?;
+    let (_, _, geom, reset) = rows.get(i)?;
+    if reset.is_some_and(|r| model::inside(r, px, py)) {
+        return Some((i, Target::Reset));
+    }
+    let hit = |rects: &[Rect]| rects.iter().position(|r| model::inside(*r, px, py));
+    let target = match geom {
+        Geom::Toggle(_) => Target::Toggle,
+        Geom::Choice(segments) => Target::Segment(hit(segments)?),
+        Geom::Slider(track) => {
+            if !model::inside(grab_rect(*track), px, py) {
+                return None;
+            }
+            Target::Slider
+        }
+        Geom::Chips(chips) => Target::Chip(hit(chips)?),
+    };
+    Some((i, target))
+}
+
+/// The moving parts of a row's control.
+enum Part {
+    Toggle {
+        on: bool,
+        brush: CompositionColorBrush,
+        knob: ShapeVisual,
+    },
+    Choice {
+        selected: Option<usize>,
+        pill: ShapeVisual,
+    },
+    Slider {
+        value: f64,
+        fill: ShapeVisual,
+        thumb: ShapeVisual,
+        label: CompositionDrawingSurface,
+    },
+    Chips {
+        on: Vec<bool>,
+        fills: Vec<ShapeVisual>,
+    },
+}
+
+struct Row {
+    setting: usize,
+    y: f32,
+    h: f32,
+    geom: Geom,
+    part: Part,
+    /// Its reset button (page DIPs) and the visual showing it.
+    reset: Rect,
+    reset_visual: SpriteVisual,
+    /// The value differs from the default: the reset button shows.
+    resettable: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Button {
+    Close,
+    File,
+    ResetAll,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hover {
+    Button(Button),
+    Side(Section),
+    Page(usize, Target),
+}
+
+struct Formats {
+    label: IDWriteTextFormat,
+    sub: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    title: IDWriteTextFormat,
+    side_title: IDWriteTextFormat,
+    icon: IDWriteTextFormat,
+    close: IDWriteTextFormat,
+    reset: IDWriteTextFormat,
+}
+
+pub struct Settings {
+    pub hwnd: HWND,
+    scale: f32,
+    lang: Lang,
+    section: Section,
+    config: Config,
+    /// The config file's error, if it does not parse: nothing is written.
+    error: Option<String>,
+    page: PageLayout,
+    screens: screens::Screens,
+    rows: Vec<Row>,
+    scroll: f32,
+    /// The slider row being dragged.
+    dragging: Option<usize>,
+    pressed: Option<Button>,
+    hover: Option<Hover>,
+    /// The pointer's last place (window DIPs), to find what is under it
+    /// after a scroll.
+    pointer: Option<(f32, f32)>,
+    /// "Reset all" was clicked once: the next click confirms.
+    confirm_reset: bool,
+    tracking: bool,
+    formats: Formats,
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    side_highlight: Option<ShapeVisual>,
+    /// The hover highlight over the sidebar and the buttons.
+    hot: Option<ShapeVisual>,
+    /// The hover highlight over the page (in the scrolled content).
+    page_hover: Option<ShapeVisual>,
+    sidebar: Option<CompositionDrawingSurface>,
+    header: Option<SpriteVisual>,
+    scroller: Option<ContainerVisual>,
+    /// The picture under a setting (Alt+Tab's style): where it goes, and
+    /// the value it shows.
+    mockup: Option<(ContainerVisual, String)>,
+    _glass: Option<Glass>,
+}
+
+fn formats(gfx: &Gfx, config: &Config) -> Result<Formats> {
+    let font = &config.theme.font;
+    let icons = &config.theme.icon_font;
+    let semi = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+    let normal = DWRITE_FONT_WEIGHT_NORMAL;
+    Ok(Formats {
+        label: gfx.text_format(font, 13.5, normal)?,
+        sub: gfx.text_format(font, 11.5, normal)?,
+        small: gfx.text_format(font, 12.5, normal)?,
+        title: gfx.text_format(font, 19.0, semi)?,
+        side_title: gfx.text_format(font, 12.0, semi)?,
+        icon: gfx.text_format(icons, 15.0, normal)?,
+        close: gfx.text_format(icons, 10.0, normal)?,
+        reset: gfx.text_format(icons, 12.0, normal)?,
+    })
+}
+
+/// `r` (DIPs) in whole pixels: edges rounded, so a control never sits
+/// across half a pixel.
+fn snap(r: Rect, s: f32) -> Rect {
+    let (l, t) = ((r.0 * s).round(), (r.1 * s).round());
+    (l, t, (( r.0 + r.2) * s).round() - l, ((r.1 + r.3) * s).round() - t)
+}
+
+/// A rounded rectangle drawn by the compositor (antialiased), at `r` in
+/// pixels, filled or outlined with `color`. Its shape follows the
+/// visual's size, so `Size` can animate.
+fn shape(gfx: &Gfx, color: Color, r: Rect, radius: f32, stroke: Option<f32>) -> Result<(ShapeVisual, CompositionColorBrush)> {
+    let c = &gfx.compositor;
+    let brush = c.CreateColorBrushWithColor(gfx::ui_color(color))?;
+    let geometry = c.CreateRoundedRectangleGeometry()?;
+    geometry.SetCornerRadius(v2(radius, radius))?;
+    let sprite = c.CreateSpriteShapeWithGeometry(&geometry)?;
+    let visual = c.CreateShapeVisual()?;
+    visual.SetOffset(v3(r.0, r.1))?;
+    visual.SetSize(v2(r.2, r.3))?;
+    match stroke {
+        Some(t) => {
+            sprite.SetStrokeBrush(&brush)?;
+            sprite.SetStrokeThickness(t)?;
+            geometry.SetOffset(v2(t / 2.0, t / 2.0))?;
+            gfx.bind(&geometry.cast()?, "Size", &format!("frame.Size - Vector2({t}, {t})"), &visual.cast()?)?;
+        }
+        None => {
+            sprite.SetFillBrush(&brush)?;
+            gfx.bind(&geometry.cast()?, "Size", "frame.Size", &visual.cast()?)?;
+        }
+    }
+    visual.Shapes()?.Append(&sprite)?;
+    Ok((visual, brush))
+}
+
+fn animate_color(gfx: &Gfx, brush: &CompositionColorBrush, color: Color) -> Result<()> {
+    let anim = gfx.compositor.CreateColorKeyFrameAnimation()?;
+    anim.InsertKeyFrameWithEasingFunction(1.0, gfx::ui_color(color), &gfx.ease()?)?;
+    anim.SetDuration(windows::Foundation::TimeSpan {
+        Duration: 180 * 10_000,
+    })?;
+    brush.StartAnimation(h!("Color"), &anim)
+}
+
+/// Each segment's width for its label.
+fn segment_widths(labels: &[gfx::TextBlock]) -> Vec<f32> {
+    labels.iter().map(|b| (b.width + 22.0).max(44.0)).collect()
+}
+
+impl Settings {
+    /// Opens the window centred on the screen under the pointer.
+    /// `activate`: take the focus (false for screenshots in debug runs).
+    pub fn open(
+        gfx: &Gfx,
+        class: PCWSTR,
+        config: &Config,
+        lang: Lang,
+        section: Section,
+        error: Option<String>,
+        activate: bool,
+    ) -> Result<Self> {
+        let mut cursor = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut cursor);
+        }
+        let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+        let scale = dx as f32 / 96.0;
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = GetMonitorInfoW(monitor, &mut info);
+        }
+        let work = info.rcWork;
+        let (w, h) = ((WIN_W * scale).round() as i32, (WIN_H * scale).round() as i32);
+        let x = work.left + ((work.right - work.left) - w) / 2;
+        let y = work.top + ((work.bottom - work.top) - h) / 2;
+        let title = if lang == Lang::Fr {
+            "Réglages de Taskless"
+        } else {
+            "Taskless settings"
+        };
+        let hwnd = crate::win::create_settings_window(
+            class,
+            title,
+            RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+        )?;
+        unsafe {
+            // Creation measured the frame before the window procedure
+            // could say there is none: measure again.
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let dark: BOOL = TRUE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as _,
+                size_of::<BOOL>() as u32,
+            );
+            let round = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &round as *const _ as _,
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+        }
+        let (target, root) = gfx.target(hwnd)?;
+        let mut me = Self {
+            hwnd,
+            scale,
+            lang,
+            section,
+            config: config.clone(),
+            error,
+            page: model::page(section, 0, &|_| (0.0, 0.0)),
+            screens: screens::Screens::default(),
+            rows: Vec::new(),
+            scroll: 0.0,
+            dragging: None,
+            pressed: None,
+            hover: None,
+            pointer: None,
+            confirm_reset: false,
+            tracking: false,
+            formats: formats(gfx, config)?,
+            _target: target,
+            root,
+            side_highlight: None,
+            hot: None,
+            page_hover: None,
+            sidebar: None,
+            header: None,
+            scroller: None,
+            mockup: None,
+            _glass: None,
+        };
+        if let Err(e) = me.build(gfx) {
+            me.destroy();
+            return Err(e);
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            if activate {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        Ok(me)
+    }
+
+    pub fn focus(&self) {
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn destroy(&self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    /// Shows `config`'s values (after a write, or the file edited by hand).
+    pub fn sync(&mut self, gfx: &Gfx, config: &Config, lang: Lang, error: Option<String>) {
+        let error_changed = error != self.error;
+        self.error = error;
+        let fallback_changed = matches!(self.section, Section::Dock | Section::Bar)
+            && self.screens.offline(screens::setting(config, self.section))
+                != self.screens.offline(screens::setting(&self.config, self.section));
+        let relayout = lang != self.lang
+            || config.theme.font != self.config.theme.font
+            || config.theme.icon_font != self.config.theme.icon_font;
+        self.lang = lang;
+        self.config = config.clone();
+        let result = if relayout {
+            formats(gfx, config).and_then(|f| {
+                self.formats = f;
+                self.build(gfx)
+            })
+        } else if fallback_changed {
+            self.build_header(gfx).and_then(|_| self.refresh_page(gfx))
+        } else if error_changed {
+            self.build_header(gfx).and_then(|_| self.apply_values(gfx, true))
+        } else {
+            self.apply_values(gfx, true)
+        };
+        if let Err(e) = result {
+            crate::log!("settings: {e}");
+        }
+    }
+
+    /// Everything, at the current scale.
+    fn build(&mut self, gfx: &Gfx) -> Result<()> {
+        let s = self.scale;
+        let c = &gfx.compositor;
+        self.root.Children()?.RemoveAll()?;
+        self.hover = None;
+        let glass = Glass::new(gfx, 0.0, TINT, self.config.theme.glass_highlight, Edge::None)?;
+        glass.set_bounds(0.0, 0.0, (WIN_W * s).round(), (WIN_H * s).round())?;
+        self.root.Children()?.InsertAtTop(&glass.frame)?;
+        self._glass = Some(glass);
+
+        // The sidebar: a lighter band with a hairline on its right.
+        let band = c.CreateSpriteVisual()?;
+        band.SetBrush(&c.CreateColorBrushWithColor(gfx::ui_color(Color::rgba(255, 255, 255, 9)))?)?;
+        band.SetSize(v2((SIDEBAR_W * s).round(), (WIN_H * s).round()))?;
+        self.root.Children()?.InsertAtTop(&band)?;
+        let line = c.CreateSpriteVisual()?;
+        line.SetBrush(&c.CreateColorBrushWithColor(gfx::ui_color(Color::rgba(255, 255, 255, 16)))?)?;
+        line.SetOffset(v3((SIDEBAR_W * s).round() - 1.0, 0.0))?;
+        line.SetSize(v2(1.0, (WIN_H * s).round()))?;
+        self.root.Children()?.InsertAtTop(&line)?;
+
+        let (hot, _) = shape(gfx, HOVER, (0.0, 0.0, 1.0, 1.0), 8.0 * s, None)?;
+        hot.SetOpacity(0.0)?;
+        self.root.Children()?.InsertAtTop(&hot)?;
+        gfx.implicit(&hot.cast()?, &["Opacity"], 120)?;
+        self.hot = Some(hot);
+
+        let (highlight, _) = shape(gfx, SELECTED, snap(self.side_rect(self.section), s), 8.0 * s, None)?;
+        self.root.Children()?.InsertAtTop(&highlight)?;
+        gfx.implicit(&highlight.cast()?, &["Offset"], 200)?;
+        self.side_highlight = Some(highlight);
+
+        let sidebar = gfx.surface((SIDEBAR_W * s).round(), (WIN_H * s).round())?;
+        self.root.Children()?.InsertAtTop(&gfx.sprite(&sidebar)?)?;
+        self.sidebar = Some(sidebar);
+        self.draw_sidebar(gfx)?;
+
+        let pane = c.CreateContainerVisual()?;
+        pane.SetOffset(v3((SIDEBAR_W * s).round(), (HEADER_H * s).round()))?;
+        pane.SetSize(v2((PANE_W * s).round(), ((WIN_H - HEADER_H) * s).round()))?;
+        pane.SetClip(&c.CreateInsetClip()?)?;
+        self.root.Children()?.InsertAtTop(&pane)?;
+        let scroller = c.CreateContainerVisual()?;
+        scroller.SetSize(v2((PANE_W * s).round(), ((WIN_H - HEADER_H) * s).round()))?;
+        pane.Children()?.InsertAtTop(&scroller)?;
+        gfx.implicit(&scroller.cast()?, &["Offset"], 160)?;
+        self.scroller = Some(scroller);
+        self.header = None;
+        self.build_header(gfx)?;
+        self.build_page(gfx)
+    }
+
+    fn side_rect(&self, section: Section) -> Rect {
+        let i = Section::ALL.iter().position(|x| *x == section).unwrap_or(0);
+        (SIDE_X, SIDE_TOP + i as f32 * SIDE_ROW, SIDEBAR_W - 2.0 * SIDE_X, SIDE_ITEM_H)
+    }
+
+    /// The sidebar's text: its title, the sections, "reset all" and
+    /// "open the file".
+    fn draw_sidebar(&self, gfx: &Gfx) -> Result<()> {
+        let Some(surface) = &self.sidebar else {
+            return Ok(());
+        };
+        let s = self.scale;
+        let f = &self.formats;
+        let text = self.config.theme.text;
+        let soft = self.config.theme.text_secondary;
+        let fr = self.lang == Lang::Fr;
+        let title = gfx.layout(if fr { "Réglages" } else { "Settings" }, &f.side_title, 20.0)?;
+        let entries = Section::ALL
+            .iter()
+            .map(|sec| {
+                Ok((
+                    gfx.layout(&sec.icon().to_string(), &f.icon, SIDE_ITEM_H)?,
+                    gfx.layout(sec.name(self.lang), &f.label, SIDE_ITEM_H)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let h = FILE_BUTTON.3;
+        let file_icon = gfx.layout("\u{E8A7}", &f.icon, h)?;
+        let file = gfx.layout(if fr { "Ouvrir le fichier" } else { "Open the file" }, &f.small, h)?;
+        let reset_icon = gfx.layout(RESET_GLYPH, &f.icon, h)?;
+        let (reset_text, reset_color) = match (self.confirm_reset, fr) {
+            (true, true) => ("Cliquer pour confirmer", ERROR_TEXT),
+            (true, false) => ("Click to confirm", ERROR_TEXT),
+            (false, true) => ("Tout réinitialiser", soft),
+            (false, false) => ("Reset all", soft),
+        };
+        let reset = gfx.layout(reset_text, &f.small, h)?;
+        gfx.draw(surface, s, |ctx| {
+            gfx::draw_text(ctx, &title, SIDE_X + 10.0, 18.0, soft)?;
+            for (i, (icon, label)) in entries.iter().enumerate() {
+                let y = SIDE_TOP + i as f32 * SIDE_ROW;
+                gfx::draw_text(ctx, icon, SIDE_X + 12.0, y, text)?;
+                gfx::draw_text(ctx, label, SIDE_X + 40.0, y, text)?;
+            }
+            let (x, y, _, _) = RESET_ALL_BUTTON;
+            gfx::draw_text(ctx, &reset_icon, x + 12.0, y, reset_color)?;
+            gfx::draw_text(ctx, &reset, x + 40.0, y, reset_color)?;
+            let (x, y, _, _) = FILE_BUTTON;
+            gfx::draw_text(ctx, &file_icon, x + 12.0, y, soft)?;
+            gfx::draw_text(ctx, &file, x + 40.0, y, soft)?;
+            Ok(())
+        })
+    }
+
+    /// The section's title, the close button and, if the file has an
+    /// error, a line saying so.
+    fn build_header(&mut self, gfx: &Gfx) -> Result<()> {
+        let s = self.scale;
+        let f = &self.formats;
+        let fr = self.lang == Lang::Fr;
+        let title = gfx.layout(self.section.name(self.lang), &f.title, 28.0)?;
+        let close = gfx.layout("\u{E8BB}", &f.close, CLOSE_BUTTON.3)?;
+        let error = match &self.error {
+            Some(_) => Some(gfx.layout(
+                if fr {
+                    "Le fichier de configuration contient une erreur : rien n'est enregistré"
+                } else {
+                    "The config file has an error: nothing is saved"
+                },
+                &f.sub,
+                16.0,
+            )?),
+            None => None,
+        };
+        let text = self.config.theme.text;
+        let surface = gfx.surface((PANE_W * s).round(), (HEADER_H * s).round())?;
+        gfx.draw(&surface, s, |ctx| {
+            let y = if error.is_some() { 6.0 } else { 15.0 };
+            gfx::draw_text(ctx, &title, CARD_X + 4.0, y, text)?;
+            if let Some(e) = &error {
+                gfx::draw_text(ctx, e, CARD_X + 4.0, 35.0, ERROR_TEXT)?;
+            }
+            let (x, y, w, _) = CLOSE_BUTTON;
+            let x = x - SIDEBAR_W + (w - close.width) / 2.0;
+            gfx::draw_text(ctx, &close, x, y, text.with_alpha(0.8))?;
+            Ok(())
+        })?;
+        let sprite = gfx.sprite(&surface)?;
+        sprite.SetOffset(v3((SIDEBAR_W * s).round(), 0.0))?;
+        if let Some(old) = self.header.take() {
+            self.root.Children()?.Remove(&old)?;
+        }
+        self.root.Children()?.InsertAtTop(&sprite)?;
+        self.header = Some(sprite);
+        Ok(())
+    }
+
+    /// Called by the host after Windows has settled a display change.
+    pub fn refresh_displays(&mut self, gfx: &Gfx) {
+        let screens = screens::Screens::read(self.section, self.lang);
+        if screens != self.screens {
+            self.screens = screens;
+            if let Err(e) = self.refresh_page(gfx) {
+                crate::log!("settings displays: {e}");
+            }
+        }
+    }
+
+    fn build_page(&mut self, gfx: &Gfx) -> Result<()> {
+        self.screens = screens::Screens::read(self.section, self.lang);
+        self.scroll = 0.0;
+        self.refresh_page(gfx)
+    }
+
+    /// Rebuild the current section's cards and controls without losing
+    /// the scroll position if a display disappears or returns.
+    fn refresh_page(&mut self, gfx: &Gfx) -> Result<()> {
+        let s = self.scale;
+        let scroller = self.scroller.clone().ok_or_else(|| Error::from(E_FAIL))?;
+        scroller.Children()?.RemoveAll()?;
+        self.hover = None;
+        self.dragging = None;
+        let f = &self.formats;
+        let theme = &self.config.theme;
+        let (text, soft, accent) = (theme.text, theme.text_secondary, theme.accent);
+        let right = CARD_X + CARD_W - CARD_PAD;
+        let left = CARD_X + CARD_PAD;
+
+        // Text, measured first: segment widths depend on it. (By the
+        // section's settings: `self.page` is still the last section's when
+        // switching.)
+        struct RowText {
+            label: gfx::TextBlock,
+            sub: Option<gfx::TextBlock>,
+            options: Vec<gfx::TextBlock>,
+        }
+        let indices = model::section_settings(self.section);
+        let mut texts = Vec::new();
+        for &i in &indices {
+            let st = &SETTINGS[i];
+            let options = match &st.control {
+                Control::Choice(opts) | Control::Chips(opts) => opts
+                    .iter()
+                    .map(|o| gfx.layout(o.label(self.lang), &f.small, SEGMENT_H))
+                    .collect::<Result<Vec<_>>>()?,
+                Control::Screens => self.screens.labels(self.lang)
+                    .zip(self.screens.rects(0.0))
+                    .map(|(label, rect)| {
+                        crate::start::centred(gfx, label, &f.small, rect.2 - 12.0, SEGMENT_H)
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                _ => Vec::new(),
+            };
+            let label = if matches!(st.control, Control::Screens)
+                && self.screens.offline(screens::setting(&self.config, self.section))
+            {
+                if self.lang == Lang::Fr { "Écrans · Principal temporaire" } else { "Screens · Using main for now" }
+            } else {
+                st.label(self.lang)
+            };
+            texts.push(RowText {
+                label: gfx.layout(label, &f.label, 20.0)?,
+                sub: match st.sub_label(self.lang) {
+                    Some(t) => Some(gfx.layout(t, &f.sub, 16.0)?),
+                    None => None,
+                },
+                options,
+            });
+        }
+
+        // Rows: a control too wide to sit beside its text (with its reset
+        // button) goes under it.
+        let widths = |i: usize| {
+            let Some(t) = indices.iter().position(|&j| j == i).and_then(|k| texts.get(k)) else {
+                return (0.0, 0.0);
+            };
+            let text_w = t.label.width.max(t.sub.as_ref().map_or(0.0, |b| b.width));
+            let control_w = match &SETTINGS[i].control {
+                Control::Toggle => TOGGLE.0,
+                Control::Slider { .. } => SLIDER_W + 12.0 + VALUE_W,
+                Control::Choice(_) => segment_widths(&t.options).iter().sum::<f32>() + 4.0,
+                Control::Chips(_) | Control::Screens => 0.0,
+            };
+            (text_w, control_w + RESET_SIZE + 8.0)
+        };
+        self.page = model::page(self.section, self.screens.len(), &widths);
+
+        // The reset glyph, drawn once for every row.
+        let glyph = gfx.layout(RESET_GLYPH, &f.reset, RESET_SIZE)?;
+        let reset_surface = gfx.surface((RESET_SIZE * s).round(), (RESET_SIZE * s).round())?;
+        gfx.draw(&reset_surface, s, |ctx| {
+            gfx::draw_text(ctx, &glyph, (RESET_SIZE - glyph.width) / 2.0, 0.0, soft)
+        })?;
+        let reset_brush = gfx.compositor.CreateSurfaceBrushWithSurface(&reset_surface)?;
+
+        // Every control's place, and its shapes: tracks and outlines under
+        // the selection, which is under the text; knobs and thumbs on top.
+        let mut rows = Vec::new();
+        let mut tracks: Vec<ShapeVisual> = Vec::new();
+        let mut selections: Vec<ShapeVisual> = Vec::new();
+        let mut tops: Vec<Visual> = Vec::new();
+        for (r, t) in self.page.rows.iter().zip(&texts) {
+            let st = &SETTINGS[r.setting];
+            let module_chips = matches!(st.control, Control::Chips(_));
+            let cy = match st.control {
+                Control::Chips(_) => r.y + CHIPS_LABEL_H / 2.0,
+                Control::Screens => r.y + model::SCREENS_LABEL_H / 2.0,
+                _ if r.stacked => r.y + model::text_height(st) - 4.0 + SEGMENT_H / 2.0 + 2.0,
+                _ => r.y + (r.h - st.preview_h()) / 2.0,
+            };
+            let (geom, part, control_left) = match &st.control {
+                Control::Toggle => {
+                    let rect = (right - TOGGLE.0, cy - TOGGLE.1 / 2.0, TOGGLE.0, TOGGLE.1);
+                    let px = snap(rect, s);
+                    let (track, brush) = shape(gfx, TOGGLE_OFF, px, px.3 / 2.0, None)?;
+                    let k = (KNOB * s).round();
+                    let inset = ((px.3 - k) / 2.0).round();
+                    let (knob, _) = shape(
+                        gfx,
+                        Color::rgba(255, 255, 255, 255),
+                        (px.0 + inset, px.1 + inset, k, k),
+                        k / 2.0,
+                        None,
+                    )?;
+                    tops.push(track.cast()?);
+                    tops.push(knob.cast()?);
+                    (Geom::Toggle(rect), Part::Toggle { on: false, brush, knob }, rect.0)
+                }
+                Control::Choice(_) => {
+                    let widths = segment_widths(&t.options);
+                    let total: f32 = widths.iter().sum::<f32>() + 4.0;
+                    let start = if r.stacked { left - 2.0 } else { right - total };
+                    let mut x = start + 2.0;
+                    let segments: Vec<Rect> = widths
+                        .iter()
+                        .map(|w| {
+                            let r = (x, cy - SEGMENT_H / 2.0, *w, SEGMENT_H);
+                            x += w;
+                            r
+                        })
+                        .collect();
+                    let track = snap((start, cy - SEGMENT_H / 2.0 - 2.0, total, SEGMENT_H + 4.0), s);
+                    tracks.push(shape(gfx, TRACK, track, 9.0 * s, None)?.0);
+                    let first = segments.first().copied().unwrap_or_default();
+                    let (pill, _) = shape(gfx, PILL, snap(first, s), 7.0 * s, None)?;
+                    pill.SetOpacity(0.0)?;
+                    selections.push(pill.clone());
+                    (Geom::Choice(segments), Part::Choice { selected: None, pill }, start)
+                }
+                Control::Slider { .. } => {
+                    let track = (right - VALUE_W - 12.0 - SLIDER_W, cy - 2.0, SLIDER_W, 4.0);
+                    let px = snap(track, s);
+                    tracks.push(shape(gfx, SLIDER_TRACK, px, px.3 / 2.0, None)?.0);
+                    let (fill, _) = shape(gfx, accent, px, px.3 / 2.0, None)?;
+                    selections.push(fill.clone());
+                    let d = (THUMB * s).round();
+                    let (thumb, _) = shape(
+                        gfx,
+                        Color::rgba(255, 255, 255, 255),
+                        (px.0, (cy * s).round() - (d / 2.0).round(), d, d),
+                        d / 2.0,
+                        None,
+                    )?;
+                    thumb.SetCenterPoint(windows_numerics::Vector3 {
+                        X: d / 2.0,
+                        Y: d / 2.0,
+                        Z: 0.0,
+                    })?;
+                    tops.push(thumb.cast()?);
+                    let label = gfx.surface((VALUE_W * s).round(), (20.0 * s).round())?;
+                    let sprite = gfx.sprite(&label)?;
+                    sprite.SetOffset(v3(
+                        ((track.0 + track.2 + 12.0) * s).round(),
+                        ((cy - 10.0) * s).round(),
+                    ))?;
+                    tops.push(sprite.cast()?);
+                    let part = Part::Slider {
+                        value: f64::NAN,
+                        fill,
+                        thumb,
+                        label,
+                    };
+                    (Geom::Slider(track), part, track.0)
+                }
+                Control::Chips(_) | Control::Screens => {
+                    let (rects, start) = if module_chips {
+                        let columns = model::chip_columns();
+                        let rects = (0..t.options.len())
+                            .map(|i| {
+                                let (col, line) = ((i % columns) as f32, (i / columns) as f32);
+                                (
+                                    left + col * (CHIP_W + CHIP_GAP),
+                                    r.y + CHIPS_LABEL_H + line * (CHIP_H + CHIP_GAP),
+                                    CHIP_W,
+                                    CHIP_H,
+                                )
+                            })
+                            .collect();
+                        (rects, right)
+                    } else {
+                        let rects = self.screens.rects(r.y);
+                        let start = rects[0].0;
+                        (rects, start)
+                    };
+                    let mut fills = Vec::new();
+                    for rc in &rects {
+                        let px = snap(*rc, s);
+                        tracks.push(shape(gfx, CHIP_EDGE, px, 8.0 * s, Some(1.0))?.0);
+                        let (fill, _) = shape(gfx, accent.with_alpha(0.85), px, 8.0 * s, None)?;
+                        fill.SetOpacity(0.0)?;
+                        selections.push(fill.clone());
+                        fills.push(fill);
+                    }
+                    let part = Part::Chips {
+                        on: vec![false; rects.len()],
+                        fills,
+                    };
+                    (Geom::Chips(rects), part, start)
+                }
+            };
+            // The reset button: left of the control, or at the label
+            // line's end when the control sits under the text.
+            let reset = if r.stacked || module_chips {
+                (right - RESET_SIZE, r.y + 8.0, RESET_SIZE, RESET_SIZE)
+            } else {
+                (control_left - 8.0 - RESET_SIZE, cy - RESET_SIZE / 2.0, RESET_SIZE, RESET_SIZE)
+            };
+            let reset_visual = gfx.compositor.CreateSpriteVisual()?;
+            reset_visual.SetBrush(&reset_brush)?;
+            let rp = snap(reset, s);
+            reset_visual.SetOffset(v3(rp.0, rp.1))?;
+            reset_visual.SetSize(v2((RESET_SIZE * s).round(), (RESET_SIZE * s).round()))?;
+            reset_visual.SetOpacity(0.0)?;
+            tops.push(reset_visual.cast()?);
+            rows.push(Row {
+                setting: r.setting,
+                y: r.y,
+                h: r.h,
+                geom,
+                part,
+                reset,
+                reset_visual,
+                resettable: false,
+            });
+        }
+
+        // Below the controls: cards and separators.
+        let height = self.page.height;
+        let under = gfx.surface((PANE_W * s).round(), (height * s).round())?;
+        let cards = self.page.cards.clone();
+        gfx.draw(&under, s, |ctx| {
+            for (top, h) in &cards {
+                gfx::fill_rounded(ctx, gfx::rect(CARD_X, *top, CARD_W, *h), 12.0, CARD)?;
+                gfx::stroke_rounded(
+                    ctx,
+                    gfx::rect(CARD_X + 0.5 / s, top + 0.5 / s, CARD_W - 1.0 / s, h - 1.0 / s),
+                    12.0,
+                    1.0 / s,
+                    CARD_EDGE,
+                )?;
+            }
+            for row in &rows {
+                if !cards.iter().any(|(top, _)| (top - row.y).abs() < 0.01) {
+                    let y = ((row.y * s).round() - 0.5) / s;
+                    let r = gfx::rect(left, y, CARD_W - 2.0 * CARD_PAD, 1.0 / s);
+                    gfx::fill_rounded(ctx, r, 0.0, SEPARATOR)?;
+                }
+            }
+            Ok(())
+        })?;
+        let children = scroller.Children()?;
+        children.InsertAtTop(&gfx.sprite(&under)?)?;
+        for v in &tracks {
+            children.InsertAtTop(v)?;
+        }
+        for v in &selections {
+            children.InsertAtTop(v)?;
+        }
+        let (page_hover, _) = shape(gfx, HOVER, (0.0, 0.0, 1.0, 1.0), 7.0 * s, None)?;
+        page_hover.SetOpacity(0.0)?;
+        gfx.implicit(&page_hover.cast()?, &["Opacity"], 120)?;
+        children.InsertAtTop(&page_hover)?;
+        self.page_hover = Some(page_hover);
+
+        // Labels.
+        let over = gfx.surface((PANE_W * s).round(), (height * s).round())?;
+        gfx.draw(&over, s, |ctx| {
+            for (row, t) in rows.iter().zip(&texts) {
+                let body = row.h - SETTINGS[row.setting].preview_h();
+                let stacked = body > model::text_height(&SETTINGS[row.setting]) + 0.5;
+                match (&t.sub, &row.geom) {
+                    (_, Geom::Chips(_)) => {
+                        let h = if matches!(SETTINGS[row.setting].control, Control::Screens) {
+                            model::SCREENS_LABEL_H
+                        } else {
+                            CHIPS_LABEL_H
+                        };
+                        gfx::draw_text(ctx, &t.label, left, row.y + (h - 20.0) / 2.0, text)?;
+                    }
+                    (Some(sub), _) => {
+                        gfx::draw_text(ctx, &t.label, left, row.y + 11.0, text)?;
+                        gfx::draw_text(ctx, sub, left, row.y + 32.0, soft)?;
+                    }
+                    (None, _) => {
+                        let h = if stacked { body - model::STACKED_H + 6.0 } else { body };
+                        gfx::draw_text(ctx, &t.label, left, row.y + (h - 20.0) / 2.0, text)?
+                    }
+                }
+                let rects = match &row.geom {
+                    Geom::Choice(segments) => segments,
+                    Geom::Chips(rects) => rects,
+                    _ => continue,
+                };
+                for (rc, b) in rects.iter().zip(&t.options) {
+                    let x = rc.0 + (rc.2 - b.width) / 2.0;
+                    let y = rc.1 + (rc.3 - SEGMENT_H) / 2.0;
+                    gfx::draw_text(ctx, b, x, y, text)?;
+                }
+            }
+            Ok(())
+        })?;
+        children.InsertAtTop(&gfx.sprite(&over)?)?;
+        for v in &tops {
+            children.InsertAtTop(v)?;
+        }
+        // The picture under its setting, at the bottom of its row.
+        self.mockup = None;
+        if let Some(r) = rows.iter().find(|r| SETTINGS[r.setting].preview) {
+            let holder = gfx.compositor.CreateContainerVisual()?;
+            let top = r.y + r.h - model::PREVIEW_H + 2.0;
+            holder.SetOffset(v3((left * s).round(), (top * s).round()))?;
+            children.InsertAtTop(&holder)?;
+            self.mockup = Some((holder, String::new()));
+        }
+
+        self.rows = rows;
+        self.scroll = self.scroll.min((self.page.height - (WIN_H - HEADER_H)).max(0.0));
+        let implicit = scroller.ImplicitAnimations()?;
+        scroller.SetImplicitAnimations(None)?;
+        scroller.SetOffset(v3(0.0, -(self.scroll * s).round()))?;
+        scroller.SetImplicitAnimations(&implicit)?;
+        self.apply_values(gfx, false)?;
+        for row in &self.rows {
+            gfx.implicit(&row.reset_visual.cast()?, &["Opacity"], 150)?;
+            match &row.part {
+                Part::Toggle { knob, .. } => gfx.implicit(&knob.cast()?, &["Offset"], 180)?,
+                Part::Choice { pill, .. } => {
+                    gfx.implicit(&pill.cast()?, &["Offset", "Size", "Opacity"], 220)?
+                }
+                Part::Chips { fills, .. } => {
+                    for f in fills {
+                        gfx.implicit(&f.cast()?, &["Opacity"], 150)?;
+                    }
+                }
+                Part::Slider { thumb, .. } => gfx.implicit(&thumb.cast()?, &["Scale"], 120)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves every control to the value in `self.config`.
+    fn apply_values(&mut self, gfx: &Gfx, animate: bool) -> Result<()> {
+        for i in 0..self.rows.len() {
+            let st: &'static model::Setting = &SETTINGS[self.rows[i].setting];
+            let resettable = !st.is_default(&self.config);
+            if resettable != self.rows[i].resettable {
+                self.rows[i].resettable = resettable;
+                self.rows[i]
+                    .reset_visual
+                    .SetOpacity(if resettable { 1.0 } else { 0.0 })?;
+            }
+            let Some(value) = st.current(&self.config) else {
+                continue;
+            };
+            match &st.control {
+                Control::Toggle => {
+                    self.set_toggle(gfx, i, value.as_bool().unwrap_or(false), animate)?
+                }
+                Control::Choice(opts) => self.set_choice(i, model::choice_index(opts, &value))?,
+                Control::Screens => {
+                    let active = self.screens.active(screens::setting(&self.config, self.section));
+                    self.set_chips(i, &active)?;
+                }
+                Control::Slider { .. } => {
+                    // Not while it is dragged: the pointer has it.
+                    if self.dragging != Some(i)
+                        && let Some(v) = model::number(&value)
+                    {
+                        self.set_slider(gfx, i, v)?;
+                    }
+                }
+                Control::Chips(opts) => {
+                    let list = model::strings(&value);
+                    let want: Vec<bool> = opts
+                        .iter()
+                        .map(|o| matches!(o.value, model::Val::S(v) if list.iter().any(|x| x == v)))
+                        .collect();
+                    self.set_chips(i, &want)?;
+                }
+            }
+        }
+        self.show_mockup(gfx)
+    }
+
+    /// The picture of the Alt+Tab style chosen, redrawn when it changes.
+    fn show_mockup(&mut self, gfx: &Gfx) -> Result<()> {
+        let style = self.config.alt_tab.style.clone();
+        let s = self.scale;
+        let Some((holder, shown)) = self.mockup.as_mut() else {
+            return Ok(());
+        };
+        if *shown == style {
+            return Ok(());
+        }
+        let w = CARD_W - 2.0 * CARD_PAD;
+        let picture = crate::switch_mockup::build(gfx, &style, w, model::PREVIEW_H - 14.0, s)?;
+        let children = holder.Children()?;
+        children.RemoveAll()?;
+        children.InsertAtTop(&picture)?;
+        *shown = style;
+        Ok(())
+    }
+
+    fn set_toggle(&mut self, gfx: &Gfx, row: usize, value: bool, animate: bool) -> Result<()> {
+        let s = self.scale;
+        let accent = self.config.theme.accent;
+        let Some(r) = self.rows.get_mut(row) else {
+            return Ok(());
+        };
+        let (Geom::Toggle(rect), Part::Toggle { on, brush, knob }) = (&r.geom, &mut r.part) else {
+            return Ok(());
+        };
+        if *on == value {
+            return Ok(());
+        }
+        *on = value;
+        let px = snap(*rect, s);
+        let k = (KNOB * s).round();
+        let inset = ((px.3 - k) / 2.0).round();
+        let x = if value { px.0 + px.2 - inset - k } else { px.0 + inset };
+        knob.SetOffset(v3(x, px.1 + inset))?;
+        let color = if value { accent } else { TOGGLE_OFF };
+        if animate {
+            animate_color(gfx, brush, color)
+        } else {
+            brush.SetColor(gfx::ui_color(color))
+        }
+    }
+
+    fn set_choice(&mut self, row: usize, index: Option<usize>) -> Result<()> {
+        let s = self.scale;
+        let Some(r) = self.rows.get_mut(row) else {
+            return Ok(());
+        };
+        let (Geom::Choice(segments), Part::Choice { selected, pill }) = (&r.geom, &mut r.part) else {
+            return Ok(());
+        };
+        if *selected == index && index.is_some() {
+            return Ok(());
+        }
+        *selected = index;
+        match index.and_then(|i| segments.get(i)) {
+            Some(seg) => {
+                let p = snap((seg.0 + 1.0, seg.1 + 1.0, seg.2 - 2.0, seg.3 - 2.0), s);
+                pill.SetOffset(v3(p.0, p.1))?;
+                pill.SetSize(v2(p.2, p.3))?;
+                pill.SetOpacity(1.0)
+            }
+            None => pill.SetOpacity(0.0),
+        }
+    }
+
+    fn set_chips(&mut self, row: usize, want: &[bool]) -> Result<()> {
+        let Some(Row {
+            part: Part::Chips { on, fills },
+            ..
+        }) = self.rows.get_mut(row)
+        else {
+            return Ok(());
+        };
+        for ((o, f), w) in on.iter_mut().zip(fills.iter()).zip(want) {
+            if *o != *w {
+                *o = *w;
+                f.SetOpacity(if *w { 1.0 } else { 0.0 })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Shows `v` on a slider. True if it changed.
+    fn set_slider(&mut self, gfx: &Gfx, row: usize, v: f64) -> Result<bool> {
+        let s = self.scale;
+        let lang = self.lang;
+        let text = self.config.theme.text;
+        let format = self.formats.label.clone();
+        let Some(r) = self.rows.get_mut(row) else {
+            return Ok(false);
+        };
+        let Control::Slider {
+            min,
+            max,
+            step,
+            unit,
+            ..
+        } = SETTINGS[r.setting].control
+        else {
+            return Ok(false);
+        };
+        let (Geom::Slider(track), Part::Slider { value, fill, thumb, label }) = (&r.geom, &mut r.part)
+        else {
+            return Ok(false);
+        };
+        if *value == v {
+            return Ok(false);
+        }
+        *value = v;
+        let px = snap(*track, s);
+        let fraction = model::slider_fraction(min, max, v) as f32;
+        let cx = (px.0 + fraction * px.2).round();
+        let d = (THUMB * s).round();
+        let cy = px.1 + px.3 / 2.0;
+        thumb.SetOffset(v3(cx - (d / 2.0).round(), (cy - d / 2.0).round()))?;
+        fill.SetSize(v2((cx - px.0).max(0.0), px.3))?;
+        let block = gfx.layout(&model::format_number(v, step, unit, lang), &format, 20.0)?;
+        gfx.draw(label, s, |ctx| {
+            gfx::draw_text(ctx, &block, VALUE_W - block.width, 0.0, text.with_alpha(0.85))
+        })?;
+        Ok(true)
+    }
+
+    fn show_section(&mut self, gfx: &Gfx, section: Section) -> Result<()> {
+        if section == self.section {
+            return Ok(());
+        }
+        self.section = section;
+        if let Some(h) = &self.side_highlight {
+            let r = snap(self.side_rect(section), self.scale);
+            h.SetOffset(v3(r.0, r.1))?;
+        }
+        self.build_header(gfx)?;
+        self.build_page(gfx)?;
+        self.update_hover()
+    }
+
+    fn scroll_by(&mut self, dips: f32) -> Result<()> {
+        let max = (self.page.height - (WIN_H - HEADER_H)).max(0.0);
+        let to = (self.scroll + dips).clamp(0.0, max);
+        if to == self.scroll {
+            return Ok(());
+        }
+        self.scroll = to;
+        if let Some(sc) = &self.scroller {
+            sc.SetOffset(v3(0.0, -(to * self.scale).round()))?;
+        }
+        self.update_hover()
+    }
+
+    /// A point in window pixels, in DIPs.
+    fn dips(&self, lp: LPARAM) -> (f32, f32) {
+        (
+            crate::win::x_lparam(lp) as f32 / self.scale,
+            crate::win::y_lparam(lp) as f32 / self.scale,
+        )
+    }
+
+    /// A window point in page coordinates, if it is over the pane.
+    fn page_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        (x >= SIDEBAR_W && y >= HEADER_H).then_some((x - SIDEBAR_W, y - HEADER_H + self.scroll))
+    }
+
+    fn button_at(x: f32, y: f32) -> Option<Button> {
+        if model::inside(CLOSE_BUTTON, x, y) {
+            Some(Button::Close)
+        } else if model::inside(FILE_BUTTON, x, y) {
+            Some(Button::File)
+        } else if model::inside(RESET_ALL_BUTTON, x, y) {
+            Some(Button::ResetAll)
+        } else {
+            None
+        }
+    }
+
+    /// What is under a page point.
+    fn page_target(&self, px: f32, py: f32) -> Option<(usize, Target)> {
+        let rows: Vec<_> = self
+            .rows
+            .iter()
+            .map(|r| (r.y, r.h, &r.geom, r.resettable.then_some(r.reset)))
+            .collect();
+        target_at(&rows, px, py)
+    }
+
+    fn hover_at(&self, x: f32, y: f32) -> Option<Hover> {
+        if let Some(b) = Self::button_at(x, y) {
+            return Some(Hover::Button(b));
+        }
+        if let Some(sec) = model::sidebar_at(x, y) {
+            return (sec != self.section).then_some(Hover::Side(sec));
+        }
+        let (px, py) = self.page_point(x, y)?;
+        let (row, target) = self.page_target(px, py)?;
+        Some(Hover::Page(row, target))
+    }
+
+    /// Finds what is under the pointer again (after a scroll or a new
+    /// page) and highlights it.
+    fn update_hover(&mut self) -> Result<()> {
+        let hover = match (self.pointer, self.dragging) {
+            (Some((x, y)), None) => self.hover_at(x, y),
+            _ => None,
+        };
+        self.set_hover(hover)
+    }
+
+    fn set_hover(&mut self, hover: Option<Hover>) -> Result<()> {
+        if hover == self.hover {
+            return Ok(());
+        }
+        let s = self.scale;
+        // The slider whose thumb was enlarged goes back.
+        if let Some(Hover::Page(row, Target::Slider)) = self.hover
+            && let Some(Row {
+                part: Part::Slider { thumb, .. },
+                ..
+            }) = self.rows.get(row)
+        {
+            thumb.SetScale(windows_numerics::Vector3 {
+                X: 1.0,
+                Y: 1.0,
+                Z: 1.0,
+            })?;
+        }
+        self.hover = hover;
+        let place = |v: &ShapeVisual, r: Rect| -> Result<()> {
+            let p = snap(r, s);
+            v.SetOffset(v3(p.0, p.1))?;
+            v.SetSize(v2(p.2, p.3))?;
+            v.SetOpacity(1.0)
+        };
+        let (mut hot_rect, mut page_rect) = (None, None);
+        match hover {
+            Some(Hover::Button(b)) => {
+                hot_rect = Some(match b {
+                    Button::Close => CLOSE_BUTTON,
+                    Button::File => FILE_BUTTON,
+                    Button::ResetAll => RESET_ALL_BUTTON,
+                })
+            }
+            Some(Hover::Side(sec)) => hot_rect = Some(self.side_rect(sec)),
+            Some(Hover::Page(row, target)) => {
+                if let Some(r) = self.rows.get(row) {
+                    page_rect = match (target, &r.geom, &r.part) {
+                        (Target::Reset, _, _) => Some(r.reset),
+                        (Target::Toggle, _, _) => Some((CARD_X + 4.0, r.y + 3.0, CARD_W - 8.0, r.h - 6.0)),
+                        (Target::Segment(j), Geom::Choice(segs), Part::Choice { selected, .. }) => {
+                            segs.get(j).filter(|_| *selected != Some(j)).map(|g| {
+                                (g.0 + 1.0, g.1 + 1.0, g.2 - 2.0, g.3 - 2.0)
+                            })
+                        }
+                        (Target::Chip(j), Geom::Chips(chips), _) => chips.get(j).copied(),
+                        (Target::Slider, _, Part::Slider { thumb, .. }) => {
+                            thumb.SetScale(windows_numerics::Vector3 {
+                                X: 1.2,
+                                Y: 1.2,
+                                Z: 1.0,
+                            })?;
+                            None
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            None => {}
+        }
+        if let Some(v) = &self.hot {
+            match hot_rect {
+                Some(r) => place(v, r)?,
+                None => v.SetOpacity(0.0)?,
+            }
+        }
+        if let Some(v) = &self.page_hover {
+            match page_rect {
+                Some(r) => place(v, r)?,
+                None => v.SetOpacity(0.0)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// A press on the page: the control under it changes (and says what
+    /// to write), or a slider starts following the pointer.
+    fn press_page(&mut self, gfx: &Gfx, px: f32, py: f32) -> Result<Option<Action>> {
+        let Some((i, target)) = self.page_target(px, py) else {
+            return Ok(None);
+        };
+        let st: &'static model::Setting = &SETTINGS[self.rows[i].setting];
+        let write = |value: toml_edit::Value| {
+            Some(Action::Write {
+                table: st.table,
+                key: st.key,
+                value,
+            })
+        };
+        match (target, &st.control) {
+            (Target::Reset, _) => Ok(Some(Action::Reset {
+                table: st.table,
+                key: st.key,
+            })),
+            (Target::Toggle, Control::Toggle) => {
+                let Part::Toggle { on, .. } = &self.rows[i].part else {
+                    return Ok(None);
+                };
+                let value = !*on;
+                self.set_toggle(gfx, i, value, true)?;
+                Ok(write(value.into()))
+            }
+            (Target::Segment(j), Control::Choice(opts)) => {
+                let Part::Choice { selected, .. } = &self.rows[i].part else {
+                    return Ok(None);
+                };
+                match opts.get(j) {
+                    Some(o) if *selected != Some(j) => {
+                        self.set_choice(i, Some(j))?;
+                        self.set_hover(None)?;
+                        Ok(write(model::opt_value(o)))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            (Target::Slider, Control::Slider { .. }) => {
+                self.dragging = Some(i);
+                self.set_hover(None)?;
+                Ok(self.drag_to(gfx, px)?)
+            }
+            (Target::Chip(j), Control::Screens) => {
+                let current = screens::setting(&self.config, self.section);
+                Ok(self.screens.press(current, j).and_then(write))
+            }
+            (Target::Chip(j), Control::Chips(opts)) => {
+                let Some(model::Val::S(value)) = opts.get(j).map(|o| o.value) else {
+                    return Ok(None);
+                };
+                let current = st
+                    .current(&self.config)
+                    .map(|v| model::strings(&v))
+                    .unwrap_or_default();
+                if let Part::Chips { on, .. } = &self.rows[i].part {
+                    let mut want = on.clone();
+                    if let Some(w) = want.get_mut(j) {
+                        *w = !*w;
+                    }
+                    self.set_chips(i, &want)?;
+                }
+                let list = model::toggle_chip(&current, opts, value);
+                let array = toml_edit::Array::from_iter(list.iter().map(|s| s.as_str()));
+                Ok(write(toml_edit::Value::Array(array)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The dragged slider follows the pointer; a new step is previewed
+    /// (applied without writing) when the setting allows it.
+    fn drag_to(&mut self, gfx: &Gfx, px: f32) -> Result<Option<Action>> {
+        let Some(i) = self.dragging else {
+            return Ok(None);
+        };
+        let Some(r) = self.rows.get(i) else {
+            return Ok(None);
+        };
+        let st: &'static model::Setting = &SETTINGS[r.setting];
+        let (Control::Slider { min, max, step, integer, .. }, Geom::Slider(track)) = (&st.control, &r.geom) else {
+            return Ok(None);
+        };
+        let fraction = ((px - track.0) / track.2) as f64;
+        let v = model::slider_value(*min, *max, *step, fraction);
+        let integer = *integer;
+        if self.set_slider(gfx, i, v)? && st.previews() && self.error.is_none() {
+            return Ok(Some(Action::Preview {
+                table: st.table,
+                key: st.key,
+                value: model::number_value(v, integer),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// The slider let go: its value is written (if it is not the file's).
+    fn release_slider(&mut self) -> Option<Action> {
+        let i = self.dragging.take()?;
+        let r = self.rows.get(i)?;
+        let st = &SETTINGS[r.setting];
+        let Control::Slider { integer, .. } = st.control else {
+            return None;
+        };
+        let Part::Slider { value, .. } = &r.part else {
+            return None;
+        };
+        Some(Action::Write {
+            table: st.table,
+            key: st.key,
+            value: model::number_value(*value, integer),
+        })
+    }
+
+    /// Handles a message of the window. The result is the message's
+    /// result (None: the default) and what the app should do.
+    pub fn handle(
+        &mut self,
+        gfx: &Gfx,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> (Option<LRESULT>, Option<Action>) {
+        let done = Some(LRESULT(0));
+        let result = (|| -> Result<(Option<LRESULT>, Option<Action>)> {
+            Ok(match msg {
+                WM_MOUSEMOVE => {
+                    // Debug builds, TASKLESS_DEMO_SETTINGS_HOVER: no leave
+                    // tracking, so a posted move keeps its hover for a
+                    // screenshot (the real pointer is elsewhere).
+                    let demo = cfg!(debug_assertions)
+                        && std::env::var_os("TASKLESS_DEMO_SETTINGS_HOVER").is_some();
+                    if !self.tracking && !demo {
+                        let mut t = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: self.hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe {
+                            let _ = TrackMouseEvent(&mut t);
+                        }
+                        self.tracking = true;
+                    }
+                    let (x, y) = self.dips(lp);
+                    self.pointer = Some((x, y));
+                    if self.dragging.is_some() {
+                        let action = self.drag_to(gfx, x - SIDEBAR_W)?;
+                        return Ok((done, action));
+                    }
+                    self.update_hover()?;
+                    (done, None)
+                }
+                WM_MOUSELEAVE => {
+                    self.tracking = false;
+                    self.pointer = None;
+                    if self.dragging.is_none() {
+                        self.set_hover(None)?;
+                    }
+                    (done, None)
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = self.dips(lp);
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                    if let Some(b) = Self::button_at(x, y) {
+                        self.pressed = Some(b);
+                        return Ok((done, None));
+                    }
+                    if let Some(sec) = model::sidebar_at(x, y) {
+                        self.show_section(gfx, sec)?;
+                        return Ok((done, None));
+                    }
+                    let action = match self.page_point(x, y) {
+                        Some((px, py)) if self.error.is_none() => self.press_page(gfx, px, py)?,
+                        _ => None,
+                    };
+                    (done, action)
+                }
+                WM_LBUTTONUP => {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    let (x, y) = self.dips(lp);
+                    if let Some(action) = self.release_slider() {
+                        self.update_hover()?;
+                        return Ok((done, Some(action)));
+                    }
+                    let pressed = self.pressed.take();
+                    let action = match (pressed, Self::button_at(x, y)) {
+                        (Some(Button::Close), Some(Button::Close)) => Some(Action::Close),
+                        (Some(Button::File), Some(Button::File)) => Some(Action::OpenFile),
+                        (Some(Button::ResetAll), Some(Button::ResetAll)) => {
+                            if self.confirm_reset {
+                                self.confirm_reset = false;
+                                unsafe {
+                                    let _ = KillTimer(Some(self.hwnd), TIMER_CONFIRM);
+                                }
+                                self.draw_sidebar(gfx)?;
+                                (self.error.is_none()).then_some(Action::ResetAll)
+                            } else {
+                                self.confirm_reset = true;
+                                unsafe {
+                                    SetTimer(Some(self.hwnd), TIMER_CONFIRM, CONFIRM_MS, None);
+                                }
+                                self.draw_sidebar(gfx)?;
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    (done, action)
+                }
+                WM_TIMER if wp.0 == TIMER_CONFIRM => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_CONFIRM);
+                    }
+                    self.confirm_reset = false;
+                    self.draw_sidebar(gfx)?;
+                    (done, None)
+                }
+                WM_CAPTURECHANGED => {
+                    let action = self.release_slider();
+                    (done, action)
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                    self.scroll_by(-delta * WHEEL_STEP)?;
+                    (done, None)
+                }
+                WM_KEYDOWN => {
+                    let vk = VIRTUAL_KEY(wp.0 as u16);
+                    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                    match vk {
+                        VK_ESCAPE => (done, Some(Action::Close)),
+                        _ if ctrl && vk.0 == b'W' as u16 => (done, Some(Action::Close)),
+                        VK_UP | VK_DOWN => {
+                            let i = Section::ALL.iter().position(|x| *x == self.section).unwrap_or(0);
+                            let n = Section::ALL.len();
+                            let next = if vk == VK_UP { (i + n - 1) % n } else { (i + 1) % n };
+                            self.show_section(gfx, Section::ALL[next])?;
+                            (done, None)
+                        }
+                        VK_NEXT => {
+                            self.scroll_by(WIN_H / 2.0)?;
+                            (done, None)
+                        }
+                        VK_PRIOR => {
+                            self.scroll_by(-WIN_H / 2.0)?;
+                            (done, None)
+                        }
+                        _ => (None, None),
+                    }
+                }
+                WM_CLOSE => (done, Some(Action::Close)),
+                WM_DPICHANGED => {
+                    let dpi = (wp.0 & 0xFFFF) as f32;
+                    let r = unsafe { &*(lp.0 as *const RECT) };
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            None,
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    self.scale = dpi / 96.0;
+                    crate::log!("settings: laid out again at scale {}", self.scale);
+                    self.build(gfx)?;
+                    (done, None)
+                }
+                WM_MOUSEACTIVATE => (Some(LRESULT(MA_ACTIVATE as isize)), None),
+                _ => (None, None),
+            })
+        })();
+        result.unwrap_or_else(|e| {
+            crate::log!("settings: {e}");
+            (None, None)
+        })
+    }
+}
+
+/// `WM_NCHITTEST` for the settings window, answered without the app (it
+/// also comes while the app is busy creating or moving the window): the
+/// header and the sidebar's top drag the window, the rest is client.
+pub fn hit_test(hwnd: HWND, lp: LPARAM) -> u32 {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+    let x = (crate::win::x_lparam(lp) - r.left) as f32 / scale;
+    let y = (crate::win::y_lparam(lp) - r.top) as f32 / scale;
+    if is_caption(x, y) { HTCAPTION } else { HTCLIENT }
+}
+
+/// Whether a window point (DIPs) drags the window.
+pub fn is_caption(x: f32, y: f32) -> bool {
+    if model::inside(CLOSE_BUTTON, x, y) {
+        return false;
+    }
+    if x < SIDEBAR_W {
+        y < SIDE_TOP - 4.0
+    } else {
+        y < HEADER_H - 6.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_and_sidebar_top_drag_the_window() {
+        assert!(is_caption(400.0, 20.0));
+        assert!(is_caption(60.0, 20.0));
+        assert!(!is_caption(60.0, SIDE_TOP + 5.0));
+        assert!(!is_caption(400.0, HEADER_H + 10.0));
+        let (x, y, w, h) = CLOSE_BUTTON;
+        assert!(!is_caption(x + w / 2.0, y + h / 2.0));
+    }
+
+    #[test]
+    fn targets_are_found_under_the_pointer() {
+        let toggle = Geom::Toggle((400.0, 10.0, 40.0, 24.0));
+        let choice = Geom::Choice(vec![(300.0, 60.0, 60.0, 26.0), (360.0, 60.0, 60.0, 26.0)]);
+        let slider = Geom::Slider((250.0, 120.0, 170.0, 4.0));
+        let chips = Geom::Chips(vec![(34.0, 190.0, 84.0, 28.0)]);
+        let reset = (360.0, 10.0, 24.0, 24.0);
+        let rows = vec![
+            (0.0, 46.0, &toggle, Some(reset)),
+            (46.0, 46.0, &choice, None),
+            (92.0, 60.0, &slider, None),
+            (152.0, 80.0, &chips, None),
+        ];
+        // A toggle's whole row, but its reset button first.
+        assert_eq!(target_at(&rows, 100.0, 20.0), Some((0, Target::Toggle)));
+        assert_eq!(target_at(&rows, 370.0, 20.0), Some((0, Target::Reset)));
+        assert_eq!(target_at(&rows, 370.0, 70.0), Some((1, Target::Segment(1))));
+        assert_eq!(target_at(&rows, 100.0, 70.0), None);
+        // A slider is grabbed a little around its track.
+        assert_eq!(target_at(&rows, 245.0, 128.0), Some((2, Target::Slider)));
+        assert_eq!(target_at(&rows, 100.0, 122.0), None);
+        assert_eq!(target_at(&rows, 50.0, 200.0), Some((3, Target::Chip(0))));
+        // Outside the cards: nothing.
+        assert_eq!(target_at(&rows, 5.0, 20.0), None);
+        let hidden = vec![(0.0, 46.0, &toggle, None)];
+        assert_eq!(target_at(&hidden, 370.0, 20.0), Some((0, Target::Toggle)));
+    }
+
+    #[test]
+    fn controls_land_on_whole_pixels() {
+        let r = snap((10.3, 7.7, 40.0, 24.0), 1.25);
+        assert_eq!(r, (13.0, 10.0, 50.0, 30.0));
+        assert_eq!(r.0.fract(), 0.0);
+        assert_eq!((r.0 + r.2).fract(), 0.0);
+    }
+}

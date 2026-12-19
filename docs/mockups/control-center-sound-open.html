@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --tile-radius: 18px; }
+  body { margin: 0; font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .caption { font-size: 13px; color: var(--muted-foreground, #9aa); margin: 6px 2px 0; line-height: 1.35; }
+  .caption b { color: var(--foreground, #eee); font-weight: 600; }
+  .scene {
+    position: relative; border-radius: var(--radius, 12px); overflow: hidden; padding: 16px;
+    height: 370px; box-sizing: border-box;
+    background:
+      radial-gradient(70% 55% at 95% 70%, #2f6bff 0 22%, #1b49d8 34%, transparent 55%),
+      radial-gradient(40% 35% at 75% 95%, #5aa0ff 0 14%, transparent 45%),
+      linear-gradient(160deg, #0e1424 0%, #0b1020 55%, #101830 100%);
+  }
+  .scene.tall { height: 478px; }
+  .bar { position: absolute; top: 8px; right: 10px; display: flex; gap: 14px; align-items: center;
+    color: #fff; font-size: 12px; font-weight: 600; opacity: .95; }
+  .bar .i { width: 14px; height: 14px; border: 1.2px solid #fff; border-radius: 4px; opacity: .9; }
+  .stack { position: absolute; top: 40px; right: 12px; width: 300px; display: flex; flex-direction: column; gap: 8px; }
+
+  /* A: floating glass tiles */
+  .tile {
+    border-radius: var(--tile-radius); padding: 12px 14px; color: #fff;
+    background: rgba(28, 30, 38, .50);
+    backdrop-filter: blur(26px) saturate(170%);
+    border: 1px solid rgba(255,255,255,.10);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.14), 0 10px 28px rgba(0,0,0,.38);
+  }
+  /* B: one panel, modules inside, concentric corners */
+  .panel {
+    position: absolute; top: 40px; right: 12px; width: 300px; padding: 9px; border-radius: 27px;
+    background: rgba(34, 36, 46, .52); backdrop-filter: blur(30px) saturate(170%);
+    border: 1px solid rgba(255,255,255,.10);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.12), 0 14px 34px rgba(0,0,0,.42);
+    display: flex; flex-direction: column; gap: 8px; box-sizing: border-box;
+  }
+  .module { border-radius: 18px; padding: 12px 14px; color: #fff;
+    background: rgba(255,255,255,.075); border: 1px solid rgba(255,255,255,.07); }
+
+  .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .title { font-size: 13px; font-weight: 600; }
+  .chip { font-size: 11.5px; padding: 3px 8px 3px 9px; border-radius: 999px; background: rgba(255,255,255,.12);
+    display: inline-flex; gap: 5px; align-items: center; color: rgba(255,255,255,.85); }
+  .chip svg { width: 10px; height: 10px; }
+
+  /* the thick slider: the icon inside the filled part */
+  .slider { position: relative; height: 26px; border-radius: 13px; background: rgba(255,255,255,.16); overflow: hidden; }
+  .slider .fill { position: absolute; inset: 0 auto 0 0; background: rgba(255,255,255,.93); border-radius: 13px; }
+  .slider svg { position: absolute; left: 8px; top: 6px; width: 14px; height: 14px; }
+
+  .media { position: relative; overflow: hidden; padding: 14px; }
+  .media .bg { position: absolute; inset: -30px; background:
+      radial-gradient(60% 70% at 25% 30%, #ff8fc8, transparent 70%),
+      radial-gradient(60% 70% at 70% 60%, #7cc6ff, transparent 70%),
+      radial-gradient(50% 60% at 40% 90%, #f3d27a, transparent 70%), #6b5f86;
+    filter: blur(28px) saturate(140%); opacity: .95; }
+  .media .veil { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(10,10,16,.30), rgba(10,10,16,.62)); }
+  .media > .in { position: relative; }
+  .row { display: flex; gap: 12px; align-items: center; }
+  .cover { width: 60px; height: 60px; border-radius: 11px; flex: none;
+    background: radial-gradient(70% 70% at 30% 30%, #ff9fd0, #d2508f 60%, #7a2b6a);
+    box-shadow: 0 6px 16px rgba(0,0,0,.35); }
+  .meta { min-width: 0; }
+  .meta .t { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta .a { font-size: 12.5px; color: rgba(255,255,255,.75); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta .s { font-size: 11px; color: rgba(255,255,255,.55); margin-top: 3px; display: flex; gap: 5px; align-items: center; }
+  .meta .s i { width: 10px; height: 10px; border-radius: 50%; background: #1ed760; display: inline-block; }
+  .prog { margin-top: 14px; height: 4px; border-radius: 2px; background: rgba(255,255,255,.22); position: relative; }
+  .prog > div { position: absolute; inset: 0 auto 0 0; width: 62%; border-radius: 2px; background: #fff; }
+  .times { display: flex; justify-content: space-between; font-size: 10.5px; color: rgba(255,255,255,.62); margin-top: 5px; font-variant-numeric: tabular-nums; }
+  .controls { display: flex; justify-content: center; align-items: center; gap: 26px; margin-top: 4px; }
+  .controls svg { width: 18px; height: 18px; }
+  .play { width: 40px; height: 40px; border-radius: 50%; background: rgba(255,255,255,.95); display: grid; place-items: center; }
+  .play svg { width: 16px; height: 16px; }
+
+  .sep { height: 1px; background: rgba(255,255,255,.08); margin: 12px -14px 10px; }
+  .label { font-size: 11px; font-weight: 600; color: rgba(255,255,255,.5); margin: 2px 0 6px; letter-spacing: .2px; }
+  .dev { display: flex; align-items: center; gap: 10px; padding: 6px 8px; margin: 0 -8px; border-radius: 10px; font-size: 12.5px; }
+  .dev.on { background: rgba(255,255,255,.10); }
+  .dev .ico { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: rgba(255,255,255,.12); flex: none; }
+  .dev.on .ico { background: #3b82f6; }
+  .dev .ico svg { width: 14px; height: 14px; }
+  .dev .n { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dev .ck { width: 14px; height: 14px; opacity: .9; }
+  .app { display: flex; align-items: center; gap: 10px; padding: 5px 0; font-size: 12.5px; }
+  .app .ai { width: 22px; height: 22px; border-radius: 6px; flex: none; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; }
+  .app .n { width: 82px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: rgba(255,255,255,.9); }
+  .mini { flex: 1; height: 4px; border-radius: 2px; background: rgba(255,255,255,.18); position: relative; }
+  .mini > div { position: absolute; inset: 0 auto 0 0; background: #fff; border-radius: 2px; }
+  .mini > span { position: absolute; top: -5px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.4); margin-left: -7px; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <symbol id="spk" viewBox="0 0 16 16"><path d="M2 6h3l4-3v10l-4-3H2z" fill="#1b1d24"/><path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.8 3.6a6 6 0 0 1 0 8.8" stroke="#1b1d24" stroke-width="1.4" fill="none" stroke-linecap="round"/></symbol>
+    <symbol id="chev" viewBox="0 0 10 10"><path d="M2 3.5l3 3 3-3" stroke="#fff" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="prev" viewBox="0 0 18 18"><path d="M4 3v12" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><path d="M15 3.5v11L6 9z" fill="#fff"/></symbol>
+    <symbol id="next" viewBox="0 0 18 18"><path d="M14 3v12" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><path d="M3 3.5v11L12 9z" fill="#fff"/></symbol>
+    <symbol id="pause" viewBox="0 0 16 16"><rect x="3.5" y="2.5" width="3" height="11" rx="1.2" fill="#15161c"/><rect x="9.5" y="2.5" width="3" height="11" rx="1.2" fill="#15161c"/></symbol>
+    <symbol id="head" viewBox="0 0 16 16"><path d="M2.5 10V8a5.5 5.5 0 0 1 11 0v2" stroke="#fff" stroke-width="1.4" fill="none"/><rect x="2" y="9" width="3" height="5" rx="1.2" fill="#fff"/><rect x="11" y="9" width="3" height="5" rx="1.2" fill="#fff"/></symbol>
+    <symbol id="spkdev" viewBox="0 0 16 16"><rect x="4" y="1.5" width="8" height="13" rx="2" stroke="#fff" stroke-width="1.3" fill="none"/><circle cx="8" cy="10" r="2.2" stroke="#fff" stroke-width="1.2" fill="none"/><circle cx="8" cy="4.6" r=".9" fill="#fff"/></symbol>
+    <symbol id="mon" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="9" rx="1.5" stroke="#fff" stroke-width="1.3" fill="none"/><path d="M6 14h4" stroke="#fff" stroke-width="1.3" stroke-linecap="round"/></symbol>
+    <symbol id="ck" viewBox="0 0 14 14"><path d="M3 7.5l2.6 2.6L11 4.5" stroke="#fff" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </defs>
+</svg>
+
+<div class="grid">
+  <div>
+    <div class="scene" style="height:690px">
+      <div class="bar"><span class="i"></span><span class="i"></span><span>Ven. 18 déc. 12:45</span></div>
+      <div class="panel">
+        <div class="module">
+          <div class="head"><span class="title">Son</span><span class="chip">Studio Headset <svg style="transform:rotate(180deg)"><use href="#chev"/></svg></span></div>
+          <div class="slider"><div class="fill" style="width:76%"></div><svg><use href="#spk"/></svg></div>
+          <div class="sep"></div>
+          <div class="label">Sortie</div>
+          <div class="dev on"><span class="ico"><svg><use href="#head"/></svg></span><span class="n">Casque (Studio Headset)</span><svg class="ck"><use href="#ck"/></svg></div>
+          <div class="dev"><span class="ico"><svg><use href="#spkdev"/></svg></span><span class="n">Haut-parleurs (USB)</span></div>
+          <div class="sep"></div>
+          <div class="label">Applications</div>
+          <div class="app"><span class="ai" style="background:#1db954">M</span><span class="n">Musique</span><div class="mini"><div style="width:80%"></div><span style="left:80%"></span></div></div>
+          <div class="app"><span class="ai" style="background:#5865f2">C</span><span class="n">Chat</span><div class="mini"><div style="width:55%"></div><span style="left:55%"></span></div></div>
+          <div class="app"><span class="ai" style="background:#d61f45">N</span><span class="n">Navigateur</span><div class="mini"><div style="width:32%"></div><span style="left:32%"></span></div></div>
+          <div class="app"><span class="ai" style="background:#55606f">♪</span><span class="n">Sons système</span><div class="mini"><div style="width:100%"></div><span style="left:100%"></span></div></div>
+        </div>
+        <div class="module media">
+          <div class="bg"></div><div class="veil"></div>
+          <div class="in">
+            <div class="row"><div class="cover"></div>
+              <div class="meta"><div class="t">Solstice</div><div class="a">June Bay</div><div class="s"><i></i>Musique</div></div></div>
+            <div class="prog"><div></div></div>
+            <div class="times"><span>2:01</span><span>-1:15</span></div>
+            <div class="controls"><svg><use href="#prev"/></svg><div class="play"><svg><use href="#pause"/></svg></div><svg><use href="#next"/></svg></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="caption"><b>B, son ouvert.</b> Le panneau grandit vers le bas ; le bloc musique descend avec lui.</p>
+  </div>
+  <div>
+    <div class="scene" style="height:690px">
+      <div class="bar"><span class="i"></span><span class="i"></span><span>Ven. 18 déc. 12:45</span></div>
+      <div class="stack">
+        <div class="tile">
+          <div class="head"><span class="title">Son</span><span class="chip">Studio Headset <svg style="transform:rotate(180deg)"><use href="#chev"/></svg></span></div>
+          <div class="slider"><div class="fill" style="width:76%"></div><svg><use href="#spk"/></svg></div>
+          <div class="sep"></div>
+          <div class="label">Sortie</div>
+          <div class="dev on"><span class="ico"><svg><use href="#head"/></svg></span><span class="n">Casque (Studio Headset)</span><svg class="ck"><use href="#ck"/></svg></div>
+          <div class="dev"><span class="ico"><svg><use href="#spkdev"/></svg></span><span class="n">Haut-parleurs (USB)</span></div>
+          <div class="sep"></div>
+          <div class="label">Applications</div>
+          <div class="app"><span class="ai" style="background:#1db954">M</span><span class="n">Musique</span><div class="mini"><div style="width:80%"></div><span style="left:80%"></span></div></div>
+          <div class="app"><span class="ai" style="background:#5865f2">C</span><span class="n">Chat</span><div class="mini"><div style="width:55%"></div><span style="left:55%"></span></div></div>
+          <div class="app"><span class="ai" style="background:#d61f45">N</span><span class="n">Navigateur</span><div class="mini"><div style="width:32%"></div><span style="left:32%"></span></div></div>
+          <div class="app"><span class="ai" style="background:#55606f">♪</span><span class="n">Sons système</span><div class="mini"><div style="width:100%"></div><span style="left:100%"></span></div></div>
+        </div>
+        <div class="tile media">
+          <div class="bg"></div><div class="veil"></div>
+          <div class="in">
+            <div class="row"><div class="cover"></div>
+              <div class="meta"><div class="t">Solstice</div><div class="a">June Bay</div><div class="s"><i></i>Musique</div></div></div>
+            <div class="prog"><div></div></div>
+            <div class="times"><span>2:01</span><span>-1:15</span></div>
+            <div class="controls"><svg><use href="#prev"/></svg><div class="play"><svg><use href="#pause"/></svg></div><svg><use href="#next"/></svg></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="caption"><b>A, son ouvert, pour comparer.</b> Les deux tuiles restent séparées ; la musique descend sous la tuile du son.</p>
+  </div>
+</div>
+</body>
+</html>
