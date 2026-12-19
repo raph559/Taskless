@@ -2,6 +2,18 @@
 
 Last updated: 2026-12-19.
 
+## Sound and Control Center without a player (2026-12-19)
+
+- With no Windows media session the panel ends at the sound controls.
+  The player, its shadow and the gap above it disappear together. A
+  paused track keeps its controls. Closing a player cancels an active
+  seek and clears outgoing covers without interrupting a volume drag.
+- All 297 workspace tests passed. Clippy passed with warnings denied.
+  An off-screen Windows Composition check exercised 12 combinations of
+  tiles and panel, mixer and connection views, and initial session state
+  at 125% scaling. With simulated tracks, each window returned to its
+  original empty height after a track change and session closure.
+
 ## Interactive Alt+Tab gallery (2026-12-19)
 
 - The [gallery](https://raph559.github.io/Taskless/?gallery=switch#guide)

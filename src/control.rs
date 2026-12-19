@@ -73,8 +73,6 @@ const APP_NAME_W: f32 = 88.0;
 /// height), the buttons, play's disc, the buttons row's middle and how far
 /// previous and next are from it.
 const MEDIA_H: f32 = 168.0;
-/// With nothing playing, only the cover's row.
-const MEDIA_IDLE_H: f32 = PY + 2.0 + COVER + PY + 2.0;
 const COVER: f32 = 60.0;
 const PROGRESS_TOP: f32 = PY + 2.0 + COVER + 14.0;
 const PROGRESS_H: f32 = 4.0;
@@ -213,8 +211,8 @@ pub struct Layout {
 
 /// The layout for the sound block open or not, with `devices` outputs and
 /// `apps` apps (an empty list keeps a row for its sentence), and
-/// something `playing` or not.
-pub fn layout(open: bool, devices: usize, apps: usize, gap: f32, playing: bool) -> Layout {
+/// an optional media session (paused sessions keep their controls).
+pub fn layout(open: bool, devices: usize, apps: usize, gap: f32, has_media: bool) -> Layout {
     let sep1 = SLIDER_TOP + SLIDER_H + 12.0;
     let outputs_label = sep1 + 11.0;
     let devices_y = outputs_label + LABEL_H + 4.0;
@@ -222,8 +220,8 @@ pub fn layout(open: bool, devices: usize, apps: usize, gap: f32, playing: bool) 
     let apps_label = sep2 + 11.0;
     let apps_y = apps_label + LABEL_H + 2.0;
     let sound_h = if open { apps_y + apps.max(1) as f32 * APP_H + 8.0 } else { SOUND_H };
-    let media_y = sound_h + gap;
-    let media_h = if playing { MEDIA_H } else { MEDIA_IDLE_H };
+    let media_y = sound_h + if has_media { gap } else { 0.0 };
+    let media_h = if has_media { MEDIA_H } else { 0.0 };
     Layout {
         sound_h,
         media_y,
@@ -968,7 +966,8 @@ pub struct ControlCenter {
     links_ui: Option<LinksUi>,
     bright_ui: Option<BrightUi>,
     links: Links,
-    media_holder: Holder,
+    /// Includes the separate glass shadow as well as the player itself.
+    media_layer: ContainerVisual,
     /// The sound block's content, clipped to it as it opens.
     sound_box: ContainerVisual,
     _header: SpriteVisual,
@@ -1060,7 +1059,8 @@ impl ControlCenter {
         }
         let screen = info.rcMonitor;
         let gap = if look == Look::Tiles { TILE_GAP } else { PANEL_PAD };
-        let lay = layout(open, devices.len(), apps.len(), gap, playing.is_some());
+        let has_media = !only_links && playing.is_some();
+        let lay = layout(open, devices.len(), apps.len(), gap, has_media);
         let inset = if look == Look::Panel { PANEL_PAD } else { 0.0 };
         // The network icon opens connections alone. The full Control Center
         // places them above sound. Opening the mixer directly omits them.
@@ -1113,7 +1113,17 @@ impl ControlCenter {
         let unseen = || -> Result<Holder> { Ok(Holder::Module(c.CreateSpriteVisual()?)) };
         let sound_holder = if only_links { unseen()? } else { holder(0.0, lay.sound_h)? };
         let links_holder = if with_links { Some(holder(-room, LINKS_H)?) } else { None };
-        let media_holder = if only_links { unseen()? } else { holder(lay.media_y, lay.media_h)? };
+        // Keep the glass, shadow and clipped content together. Shrinking just
+        // the glass would leave its nine-grid shadow below the sound block.
+        let media_layer = c.CreateContainerVisual()?;
+        media_layer.SetOffset(v3(origin.0, origin.1 + px(lay.media_y)))?;
+        media_layer.SetSize(v2(px(W), px(MEDIA_H)))?;
+        media_layer.SetIsVisible(has_media)?;
+        gfx.implicit(&media_layer.cast()?, &["Offset"], EXPAND_MS)?;
+        if !only_links {
+            Holder::new(gfx, &media_layer, look, highlight, s, (0.0, 0.0), MEDIA_H)?;
+            root.Children()?.InsertAtTop(&media_layer)?;
+        }
 
         // The sound block's content, clipped to it.
         let sound_box = c.CreateContainerVisual()?;
@@ -1319,15 +1329,12 @@ impl ControlCenter {
 
         // What is playing.
         let media_box = c.CreateContainerVisual()?;
-        media_box.SetOffset(v3(origin.0, origin.1 + px(lay.media_y)))?;
-        media_box.SetSize(v2(px(W), px(lay.media_h)))?;
+        media_box.SetSize(v2(px(W), px(MEDIA_H)))?;
         let media_shape = c.CreateRoundedRectangleGeometry()?;
         media_shape.SetCornerRadius(v2(TILE_R * s, TILE_R * s))?;
         gfx.bind(&media_shape.cast()?, "Size", "frame.Size", &media_box.cast()?)?;
         media_box.SetClip(&c.CreateGeometricClipWithGeometry(&media_shape)?)?;
-        gfx.implicit(&media_box.cast()?, &["Offset", "Size"], EXPAND_MS)?;
-        root.Children()?.InsertAtTop(&media_box)?;
-        media_box.SetIsVisible(!only_links)?;
+        media_layer.Children()?.InsertAtTop(&media_box)?;
         let media_highlight = c.CreateSpriteVisual()?;
         media_highlight.SetBrush(&c.CreateColorBrushWithColor(gfx::ui_color(text.with_alpha(0.14)))?)?;
         let round = c.CreateRoundedRectangleGeometry()?;
@@ -1433,7 +1440,7 @@ impl ControlCenter {
             links_ui,
             bright_ui: None,
             links,
-            media_holder,
+            media_layer,
             sound_box,
             _header: header,
             chip,
@@ -2122,9 +2129,13 @@ impl ControlCenter {
     /// went): everything glides to the new layout; a taller window first,
     /// a shorter one once the motion is done.
     fn relayout(&mut self, gfx: &Gfx) -> Result<()> {
-        self.layout = layout(self.open, self.devices.len(), self.apps.len(), self.gap(), self.playing.is_some());
-        self.position_blocks(gfx, false)?;
+        self.layout_blocks(gfx)?;
         self.build_lists(gfx)
+    }
+
+    fn layout_blocks(&mut self, gfx: &Gfx) -> Result<()> {
+        self.layout = layout(self.open, self.devices.len(), self.apps.len(), self.gap(), self.playing.is_some());
+        self.position_blocks(gfx, false)
     }
 
     /// A change above the sound block can move it without rebuilding its
@@ -2168,22 +2179,11 @@ impl ControlCenter {
             }
         }
         self.sound_box.SetOffset(v3(origin.0, origin.1))?;
-        match &self.media_holder {
-            Holder::Tile(g) => {
-                g.frame.SetOffset(v3(origin.0, origin.1 + px(l.media_y)))?;
-                g.frame.SetSize(v2(px(W), px(l.media_h)))?;
-            }
-            Holder::Module(v) => {
-                v.SetOffset(v3(origin.0, origin.1 + px(l.media_y)))?;
-                v.SetSize(v2(px(W), px(l.media_h)))?;
-            }
-        }
+        self.media_layer.SetOffset(v3(origin.0, origin.1 + px(l.media_y)))?;
         if let Some(p) = &self.panel {
             p.frame.SetSize(v2(px(W + 2.0 * PANEL_PAD), px(self.total() + 2.0 * PANEL_PAD)))?;
         }
         self.sound_box.SetSize(v2(px(W), px(l.sound_h)))?;
-        self.media_box.SetOffset(v3(origin.0, origin.1 + px(l.media_y)))?;
-        self.media_box.SetSize(v2(px(W), px(l.media_h)))?;
         self.lists.SetSize(v2(px(W), px(l.height)))?;
         if let Some((x, y)) = self.pointer
             && !self.holding()
@@ -2479,43 +2479,62 @@ impl ControlCenter {
     }
 
     pub fn set_playing(&mut self, gfx: &Gfx, playing: Option<NowPlaying>) -> Result<()> {
-        let came_or_went = playing.is_some() != self.playing.is_some();
-        self.playing = playing;
-        if came_or_went && self.layout.media_h != if self.playing.is_some() { MEDIA_H } else { MEDIA_IDLE_H } {
-            self.relayout(gfx)?;
+        if self.only_links || (playing.is_none() && self.playing.is_none()) {
+            return Ok(());
         }
-        self.show_track(gfx)?;
-        match &self.playing {
-            Some(p) => {
-                self.play.show(p.playing as usize)?;
-                self.play.set_opacity(1.0)?;
-                self.previous.set_opacity(if p.can_previous { 1.0 } else { 0.3 })?;
-                self.next.set_opacity(if p.can_next { 1.0 } else { 0.3 })?;
-            }
-            None => {
-                for b in [&self.previous, &self.play, &self.next] {
-                    b.set_opacity(0.0)?;
-                }
-            }
+        if let Some(p) = &playing {
+            self.show_track(gfx, p)?;
+            self.play.show(p.playing as usize)?;
+            self.previous.set_opacity(if p.can_previous { 1.0 } else { 0.3 })?;
+            self.next.set_opacity(if p.can_next { 1.0 } else { 0.3 })?;
+        } else {
+            self.clear_track(gfx)?;
+        }
+        self.playing = playing;
+        if self.playing.is_some() != (self.layout.media_h > 0.0) {
+            self.media_layer.SetIsVisible(self.playing.is_some())?;
+            self.layout_blocks(gfx)?;
         }
         self.place_progress(gfx)?;
         self.tick(gfx)
     }
 
+    /// A player can close mid-seek or during a cover transition. Discard
+    /// only its interaction and artwork, leaving any mixer drag untouched.
+    fn clear_track(&mut self, gfx: &Gfx) -> Result<()> {
+        if matches!(self.held, Some(Held::Progress(_))) || matches!(self.pressed, Some(Hit::Media(_) | Hit::Source)) {
+            self.release(gfx);
+            unsafe {
+                if GetCapture() == self.hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        if matches!(self.hovered, Some(Hit::Media(_) | Hit::Source | Hit::Progress)) {
+            self.set_hovered(gfx, None)?;
+        }
+        let children = self.media_box.Children()?;
+        if let Some(track) = self.track.take() {
+            children.Remove(&track.layers.body)?;
+            children.Remove(&track.layers.back)?;
+        }
+        for layer in self.leaving.drain(..) {
+            children.Remove(&layer)?;
+        }
+        Ok(())
+    }
+
     /// Shows what is playing: the last track shrinks a little as it fades,
     /// the new one grows into place, their blurred covers crossfading; a
     /// cover arriving late for the same track only crossfades.
-    fn show_track(&mut self, gfx: &Gfx) -> Result<()> {
-        let key = match &self.playing {
-            Some(p) => (p.title.clone(), p.artist.clone(), p.source.clone()),
-            None => Default::default(),
-        };
-        let cover = self.playing.as_ref().and_then(|p| p.cover.as_ref().map(|(_, px)| px.clone()));
+    fn show_track(&mut self, gfx: &Gfx, p: &NowPlaying) -> Result<()> {
+        let key = (p.title.clone(), p.artist.clone(), p.source.clone());
+        let cover = p.cover.as_ref().map(|(_, px)| px.clone());
         let same = self.track.as_ref().is_some_and(|t| t.key == key);
         if same && self.track.as_ref().is_some_and(|t| t.cover == cover) {
             return Ok(());
         }
-        let new = self.build_track(gfx, key, cover)?;
+        let new = self.build_track(gfx, p, key, cover)?;
         if let Some(old) = self.track.take() {
             new.layers.transition_from(gfx, old.layers, same, &self.media_box, &mut self.leaving)?;
         }
@@ -2525,16 +2544,13 @@ impl ControlCenter {
 
     /// The visuals of a track: its blurred cover (under everything in the
     /// block), cover and words.
-    fn build_track(&self, gfx: &Gfx, key: (String, String, String), cover: Option<Vec<u8>>) -> Result<Track> {
+    fn build_track(&self, gfx: &Gfx, p: &NowPlaying, key: (String, String, String), cover: Option<Vec<u8>>) -> Result<Track> {
         let c = &gfx.compositor;
         let s = self.s;
         let px = |v: f32| (v * s).round();
-        let lang = self.lang;
         let text = self.text;
-        let image = self
-            .playing
+        let image = p.cover
             .as_ref()
-            .and_then(|p| p.cover.as_ref())
             .and_then(|(n, pixels)| gfx.bitmap_bgra(pixels, *n, *n).ok().map(|b| (b, *n)));
 
         // Behind: the cover, blurred and more vivid, filling the block,
@@ -2614,24 +2630,14 @@ impl ControlCenter {
         let text_left = cr.0 + COVER + 12.0;
         let text_w = W - PX - text_left;
         let words = gfx.surface(px(text_w), px(COVER))?;
-        let (title, artist, source) = match &self.playing {
-            Some(p) => {
-                let title = if p.title.is_empty() { lang.t("nothing_playing") } else { p.title.as_str() };
-                (
-                    trimmed(gfx, title, &self.title_format, text_w, 19.0)?,
-                    Some(trimmed(gfx, &p.artist, &self.small_format, text_w, 17.0)?),
-                    Some(trimmed(gfx, &p.source, &self.caption_format, text_w, 15.0)?),
-                )
-            }
-            None => (trimmed(gfx, lang.t("nothing_playing"), &self.title_format, text_w, 19.0)?, None, None),
-        };
-        gfx.draw(&words, s, |ctx| match (&artist, &source) {
-            (Some(a), Some(src)) => {
-                gfx::draw_text(ctx, &title, 0.0, 4.0, text)?;
-                gfx::draw_text(ctx, a, 0.0, 24.0, text.with_alpha(0.78))?;
-                gfx::draw_text(ctx, src, 0.0, 43.0, text.with_alpha(0.55))
-            }
-            _ => gfx::draw_text(ctx, &title, 0.0, (COVER - 19.0) / 2.0, text.with_alpha(0.6)),
+        let (title, source) = if p.title.trim().is_empty() { (p.source.as_str(), "") } else { (p.title.as_str(), p.source.as_str()) };
+        let title = trimmed(gfx, title, &self.title_format, text_w, 19.0)?;
+        let artist = trimmed(gfx, &p.artist, &self.small_format, text_w, 17.0)?;
+        let source = trimmed(gfx, source, &self.caption_format, text_w, 15.0)?;
+        gfx.draw(&words, s, |ctx| {
+            gfx::draw_text(ctx, &title, 0.0, 4.0, text)?;
+            gfx::draw_text(ctx, &artist, 0.0, 24.0, text.with_alpha(0.78))?;
+            gfx::draw_text(ctx, &source, 0.0, 43.0, text.with_alpha(0.55))
         })?;
         let words_v = gfx.sprite(&words)?;
         words_v.SetOffset(v3(px(text_left), px(cr.1)))?;
@@ -3878,8 +3884,20 @@ mod tests {
         assert_eq!(open.height, open.media_y + MEDIA_H);
         // An empty list keeps a row for its sentence.
         assert_eq!(layout(true, 0, 0, 0.0, true).sound_h, layout(true, 1, 1, 0.0, true).sound_h);
-        // Nothing playing: the media block is only the cover's row.
-        assert_eq!(layout(false, 1, 1, TILE_GAP, false).height, SOUND_H + TILE_GAP + MEDIA_IDLE_H);
+    }
+
+    #[test]
+    fn without_a_media_session_sound_is_the_last_block() {
+        for gap in [TILE_GAP, PANEL_PAD] {
+            for open in [true, false] {
+                let idle = layout(open, 2, 3, gap, false);
+                let active = layout(open, 2, 3, gap, true);
+                assert_eq!(idle.media_h, 0.0);
+                assert_eq!(idle.height, idle.sound_h);
+                assert_eq!(active.sound_h, idle.sound_h);
+                assert_eq!(active.height - idle.height, gap + MEDIA_H);
+            }
+        }
     }
 
     #[test]

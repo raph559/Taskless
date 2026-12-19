@@ -257,13 +257,6 @@ impl Lang {
                     "System sounds"
                 }
             }
-            "nothing_playing" => {
-                if fr {
-                    "Rien en lecture"
-                } else {
-                    "Nothing playing"
-                }
-            }
             "open" => {
                 if fr {
                     "Ouvrir"

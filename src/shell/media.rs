@@ -328,6 +328,16 @@ fn follow(
     let mut last: Option<Option<NowPlaying>> = None;
     let _ = again.send(Command::Refresh);
     while let Ok(command) = inbox.recv() {
+        // Coalesce before taking the snapshot. A session closing while we
+        // attach its handlers must still wake the worker to clear the card.
+        if matches!(command, Command::Refresh) {
+            while let Ok(c) = inbox.try_recv() {
+                if !matches!(c, Command::Refresh) {
+                    let _ = again.send(c);
+                    break;
+                }
+            }
+        }
         let current = manager.GetCurrentSession().ok();
         match command {
             Command::Seek(ms) => {
@@ -373,13 +383,6 @@ fn follow(
                             Ok(())
                         }))?;
                         followed = Some((s.clone(), a, b, t));
-                    }
-                }
-                // A burst of events (a new track) makes one state.
-                while let Ok(c) = inbox.try_recv() {
-                    if !matches!(c, Command::Refresh) {
-                        let _ = again.send(c);
-                        break;
                     }
                 }
                 let state = current.as_ref().and_then(|s| read(s).ok());
