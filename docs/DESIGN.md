@@ -168,7 +168,22 @@ One process, one UI thread, two helper threads.
   `Shell_SecondaryTrayWnd`. Switching auto-hide on makes Explorer re-show
   its taskbars about 17 times in the next 0.15 s; a window-event hook hides
   them each time, and a timer re-hides them once more. After that, Explorer
-  leaves them alone.
+  leaves them alone. Its taskbars are found by class: `EnumWindows` leaves
+  out the main one while Explorer keeps it in a z-order band of the shell.
+- **Desktop icons**: Explorer saves one arrangement per grid (each
+  screen's columns and rows) and brings back the last one saved for a
+  grid, however old. Reserving a strip or changing the resolution can
+  therefore scatter the icons. A thread (src/shell/desktop.rs) remembers
+  each icon's cell before Taskless reserves anything, and puts back those
+  that left it once the work areas have settled, as well as on quit. It
+  reads the icons again as the desktop loses the focus. If Windows shuts
+  down first, the next start makes up for it, unless the icons have been
+  arranged since. Auto-arranged desktops are left alone.
+- **Animation speeds**: the compositor plays everything at
+  `general.animation_speed`. A kind with its own speed (`[animations]`,
+  src/motion.rs) has its animations written longer or shorter to match.
+  Write new animations with `Motion::<kind>.span` and wait for them with
+  `Motion::<kind>.wait`.
 - **Safety**: the native taskbar's hidden state is persisted. A panic hook,
   the next start, and `--restore-taskbar` all restore it.
 

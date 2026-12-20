@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Set the speed of each kind of animation under **Animations**: windows,
+  the dock coming up, its icons, the Start menu, panels and Alt+Tab. Each
+  follows the general speed until you move its slider.
+- Type in the settings window to find a setting by its name or by what it
+  does. Cards have titles, and settings that have no effect are hidden.
+- Edit the Start menu's search like any text field: caret, selection,
+  Ctrl+A, copy, paste and the mouse.
+- Apps pinned from an updater's shortcut no longer appear twice while open.
+  A pinned version follows its updates.
+- Desktop icons go back to their place after Taskless starts, quits or the
+  resolution changes.
+- Hide the Windows taskbar, and give windows its space, when Windows keeps
+  it above other windows after sign-in.
+- The output volume slider follows the pointer directly, and the media
+  player leaves the Control Center when nothing is playing.
+
 ## 0.2.0
 
 - Press Alt+Space to search apps, indexed files and folders, run commands

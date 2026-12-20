@@ -214,9 +214,27 @@ pub fn create_surface_window(class: PCWSTR, title: &str, r: RECT) -> Result<HWND
     }
 }
 
+/// Debug builds: windows open far from every screen, for `shot.rs`.
+#[cfg(debug_assertions)]
+pub static OUT_OF_SIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `r`, or out of sight when taking pictures of the interface.
+fn placed(r: RECT) -> RECT {
+    #[cfg(debug_assertions)]
+    if OUT_OF_SIGHT.load(std::sync::atomic::Ordering::Relaxed) {
+        return RECT {
+            left: r.left + 12_000,
+            right: r.right + 12_000,
+            ..r
+        };
+    }
+    r
+}
+
 /// A borderless, always-on-top window that can take the focus (menus,
 /// which need the keyboard and must close when another window is clicked).
 pub fn create_menu_window(class: PCWSTR, r: RECT) -> Result<HWND> {
+    let r = placed(r);
     unsafe {
         let instance = GetModuleHandleW(None)?;
         CreateWindowExW(
@@ -263,6 +281,7 @@ pub fn create_peek_window(class: PCWSTR, r: RECT) -> Result<HWND> {
 /// (`WM_NCCALCSIZE`), so DWM gives it Windows 11's rounded corners and
 /// shadow while the compositor draws everything inside.
 pub fn create_settings_window(class: PCWSTR, title: &str, r: RECT) -> Result<HWND> {
+    let r = placed(r);
     unsafe {
         let instance = GetModuleHandleW(None)?;
         CreateWindowExW(

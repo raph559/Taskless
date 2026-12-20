@@ -58,6 +58,12 @@ taskbar.
   lines and in the running processes first. To screenshot the dock's
   hover state, use `TASKLESS_DEMO_HOVER=<item index>[,<offset in icon
   widths>]` (debug builds only).
+- To see a panel without showing anything on screen, use a debug build:
+  `taskless --shot settings:animations text:dock save:<file.bmp>` or
+  `--shot start ...` (src/shot.rs lists the steps). The window opens far
+  from every screen and runs beside the owner's Taskless.
+  `--shot speeds` times real animations. `--shot icons` moves the owner's
+  desktop icons for five seconds: save `--desktop-report` first.
 - The settings window writes the config file. Test it on a copy:
   - debug builds read `TASKLESS_CONFIG=<path>` as the config file;
   - `TASKLESS_DEMO_SETTINGS=<general|dock|bar|animations|look>` opens

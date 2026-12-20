@@ -777,6 +777,12 @@ struct App {
     brightness: Option<crate::shell::brightness::Brightness>,
     screens: Vec<crate::shell::brightness::Screen>,
     /// Old bar coordinates must not be applied to a new monitor layout.
+    /// Where the desktop's icons belong.
+    desktop: crate::shell::desktop::Desktop,
+    /// The desktop has the focus: the user may be moving its icons.
+    on_desktop: bool,
+    /// Quitting, with the icons still to be put back.
+    handing_back: bool,
     pending_rebuild: Option<Rebuild>,
     scaling: Option<scaling::Refresh>,
     displays: displays::Workspace,
@@ -986,7 +992,9 @@ pub fn run() -> Result<()> {
     win::register_class(SURFACE_CLASS, Some(wndproc))?;
     win::register_class(SETTINGS_CLASS, Some(settings_wndproc))?;
     win::memory_mark("before the app");
-    let app = App::new(state)?;
+    // Before any strip is reserved or given back.
+    let desktop = crate::shell::desktop::Desktop::start();
+    let app = App::new(state, desktop)?;
     win::memory_mark("app made (graphics, bars, docks)");
     APP.with(|c| *c.borrow_mut() = Some(app));
     APP.with(|c| {
@@ -1006,12 +1014,16 @@ pub fn run() -> Result<()> {
         crate::log!("message loop ended (WM_QUIT {})", msg.wParam.0);
     }
     let app = APP.with(|c| c.borrow_mut().take());
-    drop(app);
+    if let Some(mut app) = app
+        && app.handing_back
+    {
+        app.desktop.finish();
+    }
     Ok(())
 }
 
 impl App {
-    fn new(state: State) -> Result<Self> {
+    fn new(state: State, desktop: crate::shell::desktop::Desktop) -> Result<Self> {
         let config_path = config::config_path();
         let (config, error) = config::load(&config_path);
         if let Some(e) = error {
@@ -1117,6 +1129,9 @@ impl App {
             control_click_eaten: false,
             brightness: None,
             screens: Vec::new(),
+            desktop,
+            on_desktop: false,
+            handing_back: false,
             pending_rebuild: None,
             scaling: None,
             displays: displays::Workspace::default(),
@@ -3361,7 +3376,8 @@ impl App {
         }
     }
 
-    fn shutdown(&mut self) {
+    /// `ending`: with the Windows session, which does not wait.
+    fn shutdown(&mut self, ending: bool) {
         self.set_search_shortcut(false);
         self.search = None;
         self.closing_searches.clear();
@@ -3403,8 +3419,15 @@ impl App {
         }
         crate::log!("activity over {secs} s: {:?}", self.counters);
         self.stop_tray();
+        if !ending {
+            self.desktop.remember_now();
+        }
         self.destroy_ui();
         restore_taskbar_if_hidden();
+        if !ending {
+            self.desktop.hand_back();
+            self.handing_back = true;
+        }
         self.state.taskbar_hidden = false;
         self.state.save();
         self.monitor = None;
@@ -3816,6 +3839,12 @@ impl App {
                 self.watch_foreground(hwnd);
             }
             schedule_dodge();
+        }
+        if event == EVENT_SYSTEM_FOREGROUND {
+            let on_desktop = matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW");
+            if std::mem::replace(&mut self.on_desktop, on_desktop) && !on_desktop {
+                self.desktop.remember();
+            }
         }
         if event == EVENT_SYSTEM_FOREGROUND
             && let Some((pid, _)) = self.tray_hold
@@ -4605,6 +4634,7 @@ impl App {
                                 let _ = KillTimer(Some(self.host), wp.0);
                             }
                             self.reclaim_work_areas();
+                            self.desktop.check();
                             self.displays.update_work_areas();
                             if self.displays.changed_layout() && self.pending_rebuild.is_none() {
                                 self.settle_placements();
@@ -4665,7 +4695,7 @@ impl App {
                     done(0)
                 }
                 WM_CLOSE | WM_ENDSESSION => {
-                    self.shutdown();
+                    self.shutdown(msg == WM_ENDSESSION);
                     done(0)
                 }
                 m if m == self.taskbar_created

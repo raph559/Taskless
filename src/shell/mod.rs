@@ -13,6 +13,7 @@ pub mod radios;
 pub mod notifysettings;
 pub mod apps;
 pub mod context;
+pub mod desktop;
 pub mod taskbar;
 pub mod tracker;
 pub mod trayhost;

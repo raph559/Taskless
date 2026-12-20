@@ -34,15 +34,17 @@ mod switcher;
 mod switcher_model;
 mod switcher_stills;
 mod shell;
+#[cfg(debug_assertions)]
+mod shot;
 mod state;
 mod topbar;
 mod tray;
 mod welcome;
 mod win;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
 };
@@ -118,6 +120,26 @@ fn main() {
                 }
                 break;
             }
+        }
+        std::process::exit(0);
+    }
+    // The screens, Explorer's taskbars and the desktop's icons, read only
+    // (`taskless --desktop-report`).
+    if args.iter().any(|a| a == "--desktop-report") {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        for m in win::monitors() {
+            println!("screen {} {:?} work {:?} scale {}", m.name, m.rect, m.work, m.scale);
+        }
+        for h in shell::taskbar::windows() {
+            let shown = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h) }.as_bool();
+            println!("taskbar {} {}", shell::taskbar::class_of(h), if shown { "shown" } else { "hidden" });
+        }
+        match shell::desktop::report() {
+            Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+            Err(e) => println!("no desktop view: {e}"),
         }
         std::process::exit(0);
     }
@@ -298,8 +320,33 @@ fn main() {
             }
             return;
         }
+        // Debug builds: pictures of a panel, taken out of sight.
+        #[cfg(debug_assertions)]
+        if let Some(i) = args.iter().position(|a| a == "--shot") {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _queue = CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_NONE,
+            });
+            if let Err(e) = shot::run(&args[i + 1..]) {
+                println!("shot: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         let _mutex = CreateMutexW(None, true, w!("Local\\Taskless.Instance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS && !args.iter().any(|a| a == "--diagnose") {
+        let mut running = GetLastError() == ERROR_ALREADY_EXISTS && !args.iter().any(|a| a == "--diagnose");
+        // One that is quitting (no window left, or asked to by --restart)
+        // still puts the desktop's icons back: wait for it.
+        let restarting = args.iter().any(|a| a == "--restart");
+        if running
+            && (restarting || (FindWindowW(app::HOST_CLASS, None).is_err() && FindWindowW(welcome::CLASS, None).is_err()))
+            && let Ok(mutex) = &_mutex
+        {
+            running = WaitForSingleObject(*mutex, 8000) == WAIT_TIMEOUT;
+        }
+        if running {
             if let Ok(dialog) = FindWindowW(welcome::CLASS, None) {
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(dialog);
             }

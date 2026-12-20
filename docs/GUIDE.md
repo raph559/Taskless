@@ -10,6 +10,8 @@
 [Uninstall](#uninstall)
 
 Right-click the Start button on the top bar or dock and choose **Settings…**. Under **General → Language**, choose English, French or the Windows language. You can also reset individual settings.
+To find a setting, type anywhere in the window or press **Ctrl+F**. Results come from every section, by name, by choice or by what a setting does. Press **Esc** to clear the search.
+
 If both Start buttons are hidden, run `& "$env:LOCALAPPDATA\Programs\Taskless\taskless.exe" --settings`
 in PowerShell. This starts Taskless if it isn't already running.
 
@@ -23,7 +25,7 @@ Dots mark running apps. The active app has a wider mark. The dock can also show 
 
 - Under **Dock → Visibility**, choose **Moves away**, **Hidden** or **Always shown**. Point to the small line at the bottom of the screen to bring back a hidden dock.
 - Set **Dock → Magnification** to **1×** to turn off zoom.
-- Under **Animations**, choose **Genie** or **Scale** for supported windows as they launch, minimize and return. The foreground window can also fade on close. Turn off **Windows fly into the dock** to disable this effect, or set **Animation speed** to **Off** to stop all animations.
+- Under **Animations**, choose **Genie** or **Scale** for supported windows as they launch, minimize and return. The foreground window can also fade on close. Turn off **Windows fly into the dock** to disable this effect, or set **General speed** to **Off** to stop all animations. The sliders below give windows, the dock, its icons, the Start menu, panels and Alt+Tab a speed of their own. **Auto** follows the general speed. Windows does not let apps change the speed of its own minimize animation.
 
 ## Multiple displays
 
@@ -69,7 +71,7 @@ Press **Alt+Space** or right-click **Start** in the dock or top bar and choose *
 
 ## Start and Alt+Tab
 
-Click Start or press the Windows key on its own. Start has separate pins, recent apps and an alphabetical app list. Type to filter apps. After two characters, Taskless also searches file and folder names in your user profile through the Windows Search index.
+Click Start or press the Windows key on its own. Start has separate pins, recent apps and an alphabetical app list. Type to filter apps. The search works like any text field, with selection, copy and paste. Press **Down** or **Tab** to move to the apps. After two characters, Taskless also searches file and folder names in your user profile through the Windows Search index.
 
 Preview the switchers under **Start and Alt+Tab** or in the **Alt + Tab** tab during setup. The previews use illustrated windows so your documents stay private. The top row shows **Cards** (the default) and **Icons**. Below, **Stage** centers the selected window in a carousel and **Windows** restores the system switcher.
 
