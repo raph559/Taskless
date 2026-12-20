@@ -13,7 +13,8 @@ use windows::Win32::Networking::WinHttp::{
     ERROR_WINHTTP_SECURE_FAILURE, ERROR_WINHTTP_TIMEOUT, INTERNET_DEFAULT_HTTPS_PORT,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
     WINHTTP_DECOMPRESSION_FLAG_DEFLATE, WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
@@ -26,6 +27,10 @@ pub const REPO_OWNER: &str = "raph559";
 pub const REPO_NAME: &str = "Taskless";
 pub const LATEST_API_URL: &str = "https://api.github.com/repos/raph559/Taskless/releases/latest";
 pub const RELEASES_PREFIX: &str = "https://github.com/raph559/Taskless/";
+/// Redirects to the latest published release's page. Not GitHub's API,
+/// whose 60 anonymous requests an hour are shared by everyone on the
+/// same address.
+const LATEST_PAGE_URL: &str = "https://github.com/raph559/Taskless/releases/latest";
 pub const AUTO_CHECK_COOLDOWN_SECS: u64 = 6 * 3600;
 
 const HTTP_TIMEOUT_MS: i32 = 8000;
@@ -322,8 +327,58 @@ fn is_x64_installer_name(name: &str) -> bool {
 pub fn check_now() -> CheckResult {
     match fetch_latest_json() {
         Ok(body) => parse_latest_release(&body, current_version()),
-        Err(msg) => CheckResult::Error(msg),
+        Err(msg) => match check_by_page() {
+            Ok(result) => {
+                crate::log!("updater: API unavailable ({msg}), read the releases page instead");
+                result
+            }
+            Err(page) => {
+                crate::log!("updater: releases page unavailable too ({page})");
+                CheckResult::Error(msg)
+            }
+        },
     }
+}
+
+/// The latest release from where the releases page redirects, without
+/// GitHub's API: no notes then, and the installer found by its name.
+fn check_by_page() -> Result<CheckResult, String> {
+    let page = request(LATEST_PAGE_URL, "HEAD", &[])?;
+    let location = page.location.filter(|_| (300..400).contains(&page.status));
+    let Some(release_url) = location else {
+        classify_http_status(page.status)?;
+        return Err("the releases page did not name a release".into());
+    };
+    let installer = |tag: &str, version: &str| {
+        let url = format!("{RELEASES_PREFIX}releases/download/{tag}/{INSTALLER_PREFIX}{version}{INSTALLER_SUFFIX}");
+        // Found: a redirect to where GitHub keeps the file.
+        request(&url, "HEAD", &[]).ok().filter(|r| (200..400).contains(&r.status)).map(|_| url)
+    };
+    Ok(release_from_page(&release_url, current_version(), installer))
+}
+
+/// What a release page's address says, against `current`. `installer`
+/// gives the installer's address for a tag and a version, if it exists.
+fn release_from_page(release_url: &str, current: &str, installer: impl Fn(&str, &str) -> Option<String>) -> CheckResult {
+    let Some(current_ver) = Version::parse(current) else {
+        return CheckResult::Error("invalid current version".into());
+    };
+    let tag = release_url.rsplit_once("/releases/tag/").map(|(_, t)| t).unwrap_or("");
+    let (true, Some(latest)) = (is_safe_release_url(release_url), Version::parse(tag)) else {
+        return CheckResult::Error(format!("unexpected release page: {release_url}"));
+    };
+    if latest <= current_ver {
+        return CheckResult::UpToDate { current: current_ver.to_string() };
+    }
+    let version = latest.to_string();
+    CheckResult::Available(ReleaseInfo {
+        installer_url: installer(tag, &version).filter(|u| is_safe_release_url(u)),
+        installer_size: None,
+        version,
+        tag: tag.to_string(),
+        release_url: release_url.to_string(),
+        summary: String::new(),
+    })
 }
 
 /// Runs [`check_now`] once on a single short-lived `"taskless-updater"` thread
@@ -422,8 +477,25 @@ fn add_request_header(request: &HttpHandle, header: &str) -> Result<(), String> 
 }
 
 fn fetch_latest_json() -> Result<String, String> {
-    let (host, path) =
-        split_https_url(LATEST_API_URL).ok_or_else(|| "invalid update endpoint URL".to_string())?;
+    let response = request(
+        LATEST_API_URL,
+        "GET",
+        &["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"],
+    )?;
+    classify_http_status(response.status)?;
+    String::from_utf8(response.body).map_err(|_| "release response is not valid UTF-8".into())
+}
+
+struct Response {
+    status: u32,
+    /// Where a redirect points (redirects are not followed).
+    location: Option<String>,
+    body: Vec<u8>,
+}
+
+/// One HTTPS request, its redirects not followed.
+fn request(url: &str, method: &str, headers: &[&str]) -> Result<Response, String> {
+    let (host, path) = split_https_url(url).ok_or_else(|| "invalid update endpoint URL".to_string())?;
     let agent = HSTRING::from(format!(
         "{REPO_NAME}/{} (+https://github.com/{REPO_OWNER}/{REPO_NAME})",
         current_version()
@@ -474,7 +546,7 @@ fn fetch_latest_json() -> Result<String, String> {
     let request = HttpHandle::new(unsafe {
         WinHttpOpenRequest(
             connect.raw(),
-            w!("GET"),
+            &HSTRING::from(method),
             &HSTRING::from(path),
             PCWSTR::null(),
             PCWSTR::null(),
@@ -484,8 +556,12 @@ fn fetch_latest_json() -> Result<String, String> {
     })
     .ok_or_else(|| format_winhttp_error(&Error::from_win32()))?;
 
-    add_request_header(&request, "Accept: application/vnd.github+json")?;
-    add_request_header(&request, "X-GitHub-Api-Version: 2022-11-28")?;
+    for header in headers {
+        add_request_header(&request, header)?;
+    }
+    let no_redirects = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+    unsafe { WinHttpSetOption(Some(request.raw().cast_const()), WINHTTP_OPTION_DISABLE_FEATURE, Some(&no_redirects)) }
+        .map_err(|e| format_winhttp_error(&e))?;
 
     unsafe { WinHttpSendRequest(request.raw(), None, None, 0, 0, 0) }
         .map_err(|e| format_winhttp_error(&e))?;
@@ -508,7 +584,21 @@ fn fetch_latest_json() -> Result<String, String> {
     }
     .map_err(|e| format_winhttp_error(&e))?;
 
-    classify_http_status(status)?;
+    let mut location = [0u16; 1024];
+    let mut location_len = size_of_val(&location) as u32;
+    let mut index: u32 = 0;
+    let location = unsafe {
+        WinHttpQueryHeaders(
+            request.raw(),
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(location.as_mut_ptr().cast()),
+            &mut location_len,
+            &mut index,
+        )
+    }
+    .ok()
+    .map(|_| String::from_utf16_lossy(&location[..location_len as usize / 2]));
 
     let mut body = Vec::new();
     let mut buf = [0u8; 8192];
@@ -544,7 +634,7 @@ fn fetch_latest_json() -> Result<String, String> {
         }
     }
 
-    String::from_utf8(body).map_err(|_| "release response is not valid UTF-8".into())
+    Ok(Response { status, location, body })
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,6 +1342,48 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Against GitHub itself: `cargo test live_check -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_check() {
+        println!("API: {:?}", fetch_latest_json().map(|b| b.len()));
+        println!("page: {:?}", check_by_page());
+        println!("as an older version: {:?}", release_from_page("https://github.com/raph559/Taskless/releases/tag/v0.2.1", "0.1.0", |tag, v| {
+            let url = format!("{RELEASES_PREFIX}releases/download/{tag}/{INSTALLER_PREFIX}{v}{INSTALLER_SUFFIX}");
+            request(&url, "HEAD", &[]).ok().filter(|r| (200..400).contains(&r.status)).map(|_| url)
+        }));
+        println!("check_now: {:?}", check_now());
+    }
+
+    #[test]
+    fn the_releases_page_names_the_latest_release() {
+        let page = "https://github.com/raph559/Taskless/releases/tag/v0.3.0";
+        let found = |tag: &str, v: &str| Some(format!("https://github.com/raph559/Taskless/releases/download/{tag}/Taskless-Setup-{v}-x64.exe"));
+        match release_from_page(page, "0.2.1", found) {
+            CheckResult::Available(info) => {
+                assert_eq!((info.version.as_str(), info.tag.as_str(), info.release_url.as_str()), ("0.3.0", "v0.3.0", page));
+                assert_eq!(info.download_url(), "https://github.com/raph559/Taskless/releases/download/v0.3.0/Taskless-Setup-0.3.0-x64.exe");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Without its installer: the page.
+        match release_from_page(page, "0.2.1", |_, _| None) {
+            CheckResult::Available(info) => assert_eq!(info.download_url(), page),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(release_from_page(page, "0.3.0", found), CheckResult::UpToDate { .. }));
+        // Anything but this repository's release pages.
+        for bad in ["https://example.com/releases/tag/v9.0.0", "https://github.com/raph559/Taskless/releases", "https://github.com/raph559/Taskless/releases/tag/latest"] {
+            assert!(matches!(release_from_page(bad, "0.2.1", found), CheckResult::Error(_)), "{bad}");
+        }
+        let evil = |_: &str, _: &str| Some("https://example.com/x.exe".to_string());
+        match release_from_page(page, "0.2.1", evil) {
+            CheckResult::Available(info) => assert_eq!(info.installer_url, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
 
     const SAMPLE_RELEASE_JSON: &str = r###"{
         "url": "https://api.github.com/repos/raph559/Taskless/releases/198765432",

@@ -18,6 +18,12 @@ Last updated: 2026-12-20.
   normale d’Europe centrale (UTC+1)") instead of the registry key name.
 - Control Center: the Wi-Fi and Bluetooth buttons no longer show their
   blue face for 260 ms as the panel opens.
+- The month and year views use short names on a 3 by 4 grid, every name
+  on one baseline, with a pill sized to its text for the one shown.
+- Update checks: when GitHub's API refuses (60 anonymous requests an
+  hour per address, used up here by development checks), Taskless reads
+  where `releases/latest` redirects and checks that the installer of
+  that tag exists. Checked live while the API answered 403.
 
 ## Clock & Calendar panel, update checker, interactive site, and adaptive bar fix (2026-12-20)
 
