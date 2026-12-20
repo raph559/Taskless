@@ -29,6 +29,8 @@ use windows::core::*;
 pub struct Item {
     pub id: u32,
     pub label: String,
+    /// Optional keyboard shortcut drawn muted and right-aligned.
+    pub shortcut: Option<String>,
     /// A Segoe Fluent Icons glyph shown before the label.
     pub icon: Option<char>,
     /// Or an image there instead: side, premultiplied BGRA pixels.
@@ -40,9 +42,15 @@ impl Item {
         Self {
             id,
             label: label.into(),
+            shortcut: None,
             icon: None,
             image: None,
         }
+    }
+
+    pub fn with_shortcut(mut self, shortcut: &str) -> Self {
+        self.shortcut = Some(shortcut.into());
+        self
     }
 
     pub fn with_icon(mut self, glyph: char) -> Self {
@@ -59,6 +67,7 @@ impl Item {
         Self {
             id: 0,
             label: String::new(),
+            shortcut: None,
             icon: None,
             image: None,
         }
@@ -118,7 +127,8 @@ const PAD_Y: f32 = 6.0;
 const INSET: f32 = 6.0;
 const ICON_X: f32 = 14.0;
 const TEXT_X: f32 = 42.0;
-const PAD_RIGHT: f32 = 22.0;
+const SHORTCUT_GAP: f32 = 24.0;
+const PAD_RIGHT: f32 = 20.0;
 const MIN_W: f32 = 200.0;
 const RADIUS: f32 = 14.0;
 const GAP: f32 = 10.0;
@@ -244,11 +254,18 @@ impl Menu {
         }
         let work = info.rcWork;
 
-        // Measure the labels to size the panel.
+        // Measure the labels and optional shortcuts to size the panel.
         let format = gfx.text_format(&config.theme.font, 13.5, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let shortcut_format =
+            gfx.text_format(&config.theme.font, 11.5, DWRITE_FONT_WEIGHT_NORMAL)?;
         let icon_format =
             gfx.text_format(&config.theme.icon_font, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-        let blocks: Vec<Option<(TextBlock, Option<TextBlock>)>> = items
+        struct RowBlocks {
+            label: TextBlock,
+            icon: Option<TextBlock>,
+            shortcut: Option<TextBlock>,
+        }
+        let blocks: Vec<Option<RowBlocks>> = items
             .iter()
             .map(|i| {
                 if i.id == 0 {
@@ -259,19 +276,23 @@ impl Menu {
                     Some(g) => Some(gfx.layout(&g.to_string(), &icon_format, ROW_H)?),
                     None => None,
                 };
-                Ok(Some((label, icon)))
+                let shortcut = match &i.shortcut {
+                    Some(sc) => Some(gfx.layout(sc, &shortcut_format, ROW_H)?),
+                    None => None,
+                };
+                Ok(Some(RowBlocks { label, icon, shortcut }))
             })
             .collect::<Result<_>>()?;
-        let text_w = blocks
+        let row_widths: Vec<(f32, f32)> = blocks
             .iter()
             .flatten()
-            .map(|(b, _)| b.width)
-            .fold(0.0, f32::max);
+            .map(|b| (b.label.width, b.shortcut.as_ref().map_or(0.0, |s| s.width)))
+            .collect();
         let rows_dip = layout(&items);
         let columns = grid_columns(items.len());
         let (w_dip, h_dip) = match style {
             Style::List => (
-                (TEXT_X + text_w + PAD_RIGHT).max(MIN_W).ceil(),
+                list_width(&row_widths),
                 rows_dip.last().map(|(t, h)| t + h).unwrap_or(0.0) + PAD_Y,
             ),
             Style::Grid => {
@@ -367,6 +388,7 @@ impl Menu {
         let surface = gfx.surface(pw, ph)?;
         let text = config.theme.text;
         let soft = text.with_alpha(0.75);
+        let muted = text.with_alpha(0.5);
         let separator = Color::rgba(255, 255, 255, 26);
         gfx.draw(&surface, s, |ctx| {
             if style == Style::Grid {
@@ -394,7 +416,7 @@ impl Menu {
             }
             for ((block, (top, height)), image) in blocks.iter().zip(&rows_dip).zip(&images) {
                 match block {
-                    Some((label, icon)) => {
+                    Some(RowBlocks { label, icon, shortcut }) => {
                         if let Some(image) = image {
                             let size = 16.0;
                             unsafe {
@@ -416,6 +438,10 @@ impl Menu {
                             gfx::draw_text(ctx, icon, ICON_X, *top, soft)?;
                         }
                         gfx::draw_text(ctx, label, TEXT_X, *top, text)?;
+                        if let Some(sc) = shortcut {
+                            let x = w_dip - PAD_RIGHT - sc.width;
+                            gfx::draw_text(ctx, sc, x, *top, muted)?;
+                        }
                     }
                     None => {
                         let y = top + height / 2.0;
@@ -686,9 +712,27 @@ impl Menu {
     }
 }
 
+/// Panel width (DIPs) for list items given each row's `(label_w, shortcut_w)`.
+fn list_width(rows: &[(f32, f32)]) -> f32 {
+    let content = rows
+        .iter()
+        .map(|&(label, sc)| if sc > 0.0 { label + SHORTCUT_GAP + sc } else { label })
+        .fold(0.0, f32::max);
+    (TEXT_X + content + PAD_RIGHT).max(MIN_W).ceil()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_width_leaves_gap_for_shortcuts() {
+        assert_eq!(list_width(&[(80.0, 0.0)]), MIN_W);
+        assert_eq!(
+            list_width(&[(100.0, 110.0), (160.0, 0.0)]),
+            (TEXT_X + 100.0 + SHORTCUT_GAP + 110.0 + PAD_RIGHT).ceil()
+        );
+    }
 
     #[test]
     fn grids_stay_near_square() {

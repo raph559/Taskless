@@ -460,20 +460,20 @@ impl App {
             return None;
         }
         let fr = self.lang == Lang::Fr;
-        let mut text = if fr {
-            "Tout ramener sur l’écran principal"
+        let label = if fr {
+            "Réunir les fenêtres"
         } else {
-            "Gather windows on main display"
-        }
-        .to_string();
+            "Gather windows"
+        };
+        let mut item = Item::new(CMD_GATHER, label).with_icon('\u{E7F4}');
         if self.displays.hotkey {
-            text.push_str(if fr {
-                "   Ctrl+Alt+Maj+Début"
+            item = item.with_shortcut(if fr {
+                "Ctrl+Alt+Maj+Début"
             } else {
-                "   Ctrl+Alt+Shift+Home"
+                "Ctrl+Alt+Shift+Home"
             });
         }
-        Some(Item::new(CMD_GATHER, &text).with_icon('\u{E7F4}'))
+        Some(item)
     }
 
     pub(super) fn display_menu(

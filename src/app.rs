@@ -6672,13 +6672,16 @@ impl App {
     fn bar_menu(&self) -> Vec<crate::menu::Item> {
         use crate::menu::Item;
         let t = |k| self.lang.t(k);
-        let search = match (self.search_hotkey, self.lang) {
-            (true, Lang::Fr) => "Taskless Search    Alt+Espace",
-            (true, Lang::En) => "Taskless Search    Alt+Space",
-            _ => "Taskless Search",
-        };
+        let mut search = Item::new(CMD_SEARCH, "Taskless Search").with_icon('\u{E721}');
+        if self.search_hotkey {
+            search = search.with_shortcut(if self.lang == Lang::Fr {
+                "Alt+Espace"
+            } else {
+                "Alt+Space"
+            });
+        }
         let mut items = vec![
-            Item::new(CMD_SEARCH, search).with_icon('\u{E721}'),
+            search,
             Item::new(CMD_TASKMGR, t("taskmgr")).with_icon(ICON_TASKMGR),
         ];
         if let Some(gather) = self.gather_menu() {
