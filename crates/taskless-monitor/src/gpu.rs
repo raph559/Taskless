@@ -53,20 +53,26 @@ impl Gpu {
         }
     }
 
-    pub fn sample(&mut self) -> Vec<GpuStats> {
-        let (usage, memory) = match &self.counters {
+    pub fn sample(&mut self, collect_pids: bool) -> (Vec<GpuStats>, HashMap<u32, f32>) {
+        let (usage, pids, memory) = match &self.counters {
             Some((query, engine, memory)) => {
                 query.collect();
-                (
-                    engine_usage(engine.array()),
-                    memory
-                        .map(|m| adapter_memory(m.array()))
-                        .unwrap_or_default(),
-                )
+                let engine_rows = engine.array();
+                let usage = engine_usage(&engine_rows);
+                let pids = if collect_pids {
+                    pid_usage(&engine_rows)
+                } else {
+                    HashMap::new()
+                };
+                let memory = memory
+                    .map(|m| adapter_memory(m.array()))
+                    .unwrap_or_default();
+                (usage, pids, memory)
             }
             None => Default::default(),
         };
-        self.adapters
+        let gpus = self
+            .adapters
             .iter()
             .map(|a| {
                 let mut s = GpuStats {
@@ -86,7 +92,8 @@ impl Gpu {
                 }
                 s
             })
-            .collect()
+            .collect();
+        (gpus, pids)
     }
 }
 
@@ -152,18 +159,24 @@ fn instance_luid(instance: &str) -> Option<String> {
     Some(key.to_string())
 }
 
+/// Extracts the numeric PID from a counter instance like `pid_1234_luid_...`.
+fn instance_pid(instance: &str) -> Option<u32> {
+    let lower = instance.to_ascii_lowercase();
+    field(&lower, "pid_")?.parse().ok()
+}
+
 /// Task Manager's method: sum each engine over all processes, then take the
 /// busiest engine of each adapter.
-fn engine_usage(rows: Vec<(String, f64)>) -> HashMap<String, f32> {
+fn engine_usage(rows: &[(String, f64)]) -> HashMap<String, f32> {
     let mut engines: HashMap<(String, String), f64> = HashMap::new();
     for (name, value) in rows {
-        let Some(luid) = instance_luid(&name) else {
+        let Some(luid) = instance_luid(name) else {
             continue;
         };
         let lower = name.to_ascii_lowercase();
         let phys = field(&lower, "phys_").unwrap_or("0");
         let eng = field(&lower, "eng_").unwrap_or("0");
-        *engines.entry((luid, format!("{phys}/{eng}"))).or_default() += value;
+        *engines.entry((luid, format!("{phys}/{eng}"))).or_default() += *value;
     }
     let mut out: HashMap<String, f32> = HashMap::new();
     for ((luid, _), sum) in engines {
@@ -172,6 +185,28 @@ fn engine_usage(rows: Vec<(String, f64)>) -> HashMap<String, f32> {
         *slot = slot.max(v);
     }
     out
+}
+
+/// Sums active GPU engine utilisation per PID from the already-collected PDH
+/// rows, clamping each process total to `0..=100`.
+pub(crate) fn pid_usage(rows: &[(String, f64)]) -> HashMap<u32, f32> {
+    let mut totals: HashMap<u32, f64> = HashMap::new();
+    for (name, value) in rows {
+        if !value.is_finite() || *value <= 0.0 {
+            continue;
+        }
+        let Some(pid) = instance_pid(name) else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        *totals.entry(pid).or_default() += *value;
+    }
+    totals
+        .into_iter()
+        .map(|(pid, sum)| (pid, sum.clamp(0.0, 100.0) as f32))
+        .collect()
 }
 
 fn adapter_memory(rows: Vec<(String, f64)>) -> HashMap<String, u64> {
@@ -342,9 +377,54 @@ mod tests {
                 7.0,
             ),
         ];
-        let usage = engine_usage(rows);
+        let usage = engine_usage(&rows);
         assert_eq!(usage["luid_0x00000000_0x0000d1b0"], 55.0);
         assert_eq!(usage["luid_0x00000000_0x0000aaaa"], 7.0);
+    }
+
+    #[test]
+    fn extracts_and_sums_gpu_usage_per_pid() {
+        let rows = vec![
+            (
+                "pid_42_luid_0x00000000_0x0000D1B0_phys_0_eng_0_engtype_3D".into(),
+                25.5,
+            ),
+            (
+                "PID_42_luid_0x00000000_0x0000D1B0_phys_0_eng_3_engtype_VideoDecode".into(),
+                14.5,
+            ),
+            (
+                "pid_77_luid_0x00000000_0x0000D1B0_phys_0_eng_0_engtype_3D".into(),
+                80.0,
+            ),
+            (
+                "pid_77_luid_0x00000000_0x0000D1B0_phys_0_eng_1_engtype_Copy".into(),
+                50.0,
+            ),
+            (
+                "pid_99_luid_0x00000000_0x0000D1B0_phys_0_eng_0_engtype_3D".into(),
+                0.0,
+            ),
+            (
+                "pid_0_luid_0x00000000_0x0000D1B0_phys_0_eng_0_engtype_3D".into(),
+                12.0,
+            ),
+            (
+                "pid_bad_luid_0x00000000_0x0000D1B0_phys_0_eng_0_engtype_3D".into(),
+                10.0,
+            ),
+            (
+                "pid_55_luid_0x00000000_0x0000D1B0_phys_0_eng_0_engtype_3D".into(),
+                f64::NAN,
+            ),
+        ];
+        let pids = pid_usage(&rows);
+        assert_eq!(pids.len(), 2);
+        assert!((pids[&42] - 40.0).abs() < 0.001);
+        assert_eq!(pids[&77], 100.0);
+        assert!(!pids.contains_key(&99));
+        assert!(!pids.contains_key(&0));
+        assert!(!pids.contains_key(&55));
     }
 
     #[test]

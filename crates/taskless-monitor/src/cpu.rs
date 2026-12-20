@@ -1,7 +1,11 @@
 use crate::CpuStats;
 use crate::pdh::{Counter, Query};
+use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::core::w;
 
 pub struct Cpu {
+    name: String,
     query: Query,
     total: Counter,
     cores: Option<Counter>,
@@ -29,6 +33,7 @@ impl Cpu {
         let performance = query.add(r"\Processor Information(_Total)\% Processor Performance");
         query.collect();
         Some(Self {
+            name: read_processor_name(),
             query,
             total,
             cores,
@@ -53,11 +58,54 @@ impl Cpu {
             _ => None,
         };
         CpuStats {
+            name: self.name.clone(),
             usage,
             per_core,
             frequency_mhz,
         }
     }
+}
+
+fn read_processor_name() -> String {
+    let subkey = w!(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
+    let value = w!("ProcessorNameString");
+    let mut bytes = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if status != ERROR_SUCCESS || bytes == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(size_of::<u16>())];
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return String::new();
+    }
+    let words = ((bytes as usize) / size_of::<u16>()).min(buf.len());
+    decode_wide_trimmed(&buf[..words])
+}
+
+fn decode_wide_trimmed(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().to_string()
 }
 
 /// Drops the `_Total` rows and sorts instances like "0,3" or "3" numerically.
@@ -79,7 +127,7 @@ pub(crate) fn order_cores(rows: Vec<(String, f64)>) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::order_cores;
+    use super::{decode_wide_trimmed, order_cores};
 
     #[test]
     fn orders_processor_information_instances() {
@@ -97,5 +145,20 @@ mod tests {
     fn orders_plain_processor_instances() {
         let rows = vec![("1".to_string(), 1.0), ("0".to_string(), 0.5)];
         assert_eq!(order_cores(rows), vec![0.5, 1.0]);
+    }
+
+    #[test]
+    fn decodes_and_trims_processor_name() {
+        let mut wide: Vec<u16> = "  AMD Ryzen 9 9950X 16-Core Processor   "
+            .encode_utf16()
+            .collect();
+        wide.push(0);
+        wide.extend("ignored".encode_utf16());
+        assert_eq!(
+            decode_wide_trimmed(&wide),
+            "AMD Ryzen 9 9950X 16-Core Processor"
+        );
+        assert_eq!(decode_wide_trimmed(&[0]), "");
+        assert_eq!(decode_wide_trimmed(&[]), "");
     }
 }
