@@ -149,14 +149,14 @@ pub fn demo_release(lang: crate::format::Lang) -> ReleaseInfo {
             "Clock and calendar flyout, native hardware detail graphs, and built-in update checks."
         }
     };
+    // The next minor version: always newer than this build.
+    let current = Version::parse(current_version()).unwrap_or(Version { major: 0, minor: 0, patch: 0 });
+    let next = Version { minor: current.minor + 1, patch: 0, ..current };
     ReleaseInfo {
-        version: "0.3.0".into(),
-        tag: "v0.3.0".into(),
-        release_url: "https://github.com/raph559/Taskless/releases/tag/v0.3.0".into(),
-        installer_url: Some(
-            "https://github.com/raph559/Taskless/releases/download/v0.3.0/Taskless-Setup-0.3.0-x64.exe"
-                .into(),
-        ),
+        version: next.to_string(),
+        tag: format!("v{next}"),
+        release_url: format!("{RELEASES_PREFIX}releases/tag/v{next}"),
+        installer_url: Some(format!("{RELEASES_PREFIX}releases/download/v{next}/{INSTALLER_PREFIX}{next}{INSTALLER_SUFFIX}")),
         installer_size: Some(3_420_000),
         summary: summary.into(),
     }
