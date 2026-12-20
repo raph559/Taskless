@@ -376,6 +376,9 @@ impl App {
             return;
         };
         let Some(frame) = Snapshot::capture(hwnd, &screen.monitor) else {
+            if allow_move {
+                self.move_full_screen(hwnd);
+            }
             return;
         };
         if allow_move {
@@ -420,6 +423,34 @@ impl App {
             history.request = None;
             // SetWindowPos on another UI thread completes asynchronously.
             // Observe it once, including windows that aren't in front.
+            self.displays.enqueue(hwnd, self.host);
+        }
+    }
+
+    /// A window covering its screen (a borderless game) is no frame to
+    /// carry over: it covers the screen asked for instead. The move used
+    /// to wait for a frame that never came.
+    fn move_full_screen(&mut self, hwnd: HWND) {
+        let raw = hwnd.0 as isize;
+        let target = self
+            .displays
+            .windows
+            .get(&raw)
+            .and_then(|w| w.history.request.as_ref())
+            .and_then(|r| self.displays.screens.iter().find(|s| s.id == r.target()))
+            .map(|s| s.monitor.clone());
+        let Some(target) = target else { return };
+        let here = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if here == target.handle || !super::fills_monitor(hwnd, here) || apps::is_restricted(hwnd) {
+            return;
+        }
+        let (w, h) = win::rect_wh(&target.rect);
+        let flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        if unsafe { SetWindowPos(hwnd, None, target.rect.left, target.rect.top, w, h, flags) }.is_ok() {
+            crate::log!("displays: move full-screen {:?} to {}", hwnd.0, target.name);
+            if let Some(window) = self.displays.windows.get_mut(&raw) {
+                window.history.request = None;
+            }
             self.displays.enqueue(hwnd, self.host);
         }
     }
@@ -559,14 +590,20 @@ impl App {
     }
 
     pub(super) fn display_action(&mut self, hwnd: HWND, command: &Command) {
-        if self.frozen()
-            || self.displays.settling
-            || !self
-                .tracker
-                .windows
-                .iter()
-                .any(|w| w.hwnd == hwnd && w.key == command.app && w.started == command.started)
+        if !self
+            .tracker
+            .windows
+            .iter()
+            .any(|w| w.hwnd == hwnd && w.key == command.app && w.started == command.started)
         {
+            return;
+        }
+        // A move asked during a display change waits for it to settle (a
+        // game changing modes sends one after another); a preference is
+        // only written then.
+        let busy = self.frozen() || self.displays.settling;
+        if busy && !matches!(command.action, Action::Move(_)) {
+            crate::log!("displays: {:?} asked while the screens change, ignored", hwnd.0);
             return;
         }
         let present = |id: &str| self.displays.screens.iter().any(|s| s.id == id);
