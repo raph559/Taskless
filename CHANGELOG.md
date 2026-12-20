@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0
+
+- Click CPU, GPU, VRAM, RAM or the network rate in the top bar for a
+  glass panel with a 60-second graph, per-core load, GPU sensors, link
+  speed and the busiest processes. Processes are read only while a panel
+  is open.
+- Click the clock for a calendar panel with the time zone, world clocks
+  (`topbar.world_clocks`) and shortcuts to notifications and date
+  settings. Months slide in from their side. Click the month's name to
+  pick a month, then a year.
+- Taskless checks GitHub for a new version at most every six hours and
+  shows it under **Settings → General**. It falls back to the releases
+  page when GitHub's API limit is reached.
+- A borderless full-screen game already running when Taskless starts, or
+  after a display change, hides the bar and dock on its screen.
+- A game switching to exclusive full screen no longer minimizes itself
+  when its display mode changes.
+- Pulling a recent app off the dock over a full-screen app no longer
+  leaves it stuck.
+- The adaptive top bar no longer streaks over illustrated title bars and
+  wide active tabs.
+- The Control Center's Wi-Fi and Bluetooth buttons no longer flash blue
+  as it opens.
+
 ## 0.2.1
 
 - Alt+Tab takes foreground focus so full-screen games stop reacting to the

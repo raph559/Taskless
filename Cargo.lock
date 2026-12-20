@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "taskless"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "taffy",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "taskless-monitor"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "windows",
 ]

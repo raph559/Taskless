@@ -147,7 +147,7 @@ Choose **Control Center → Look** to switch between separate glass tiles and a 
 
 **Start at sign-in.** This is off in first-run setup. Enabling it in a release build adds a `Taskless` value to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Turn off **General → Start Taskless with Windows** to remove it.
 
-**Update checks.** Automatic update checking sends a single HTTPS GET request to the public GitHub Releases API (`api.github.com/repos/raph559/Taskless/releases/latest`) at most once every six hours. No user data or telemetry is sent, and no files are downloaded automatically.
+**Update checks.** Automatic update checking sends a single HTTPS GET request to the public GitHub Releases API (`api.github.com/repos/raph559/Taskless/releases/latest`), or, when that API's hourly limit is reached, to the `releases/latest` page and the installer it names, at most once every six hours. No user data or telemetry is sent, and no files are downloaded automatically.
 
 **Input hooks.** Taskless installs a low-level keyboard hook for the Windows key alone, Alt+Tab and the volume keys. Windows shortcuts such as Win+E still work. Taskless registers Alt+Space separately as a global shortcut for Search. It also watches Alt+F4 and left mouse button events to time window animations and dismiss panels. Quit Taskless to remove the keyboard and mouse hooks. You can give individual controls back to Windows while Taskless runs.
 
@@ -236,7 +236,7 @@ Faites un clic droit sur le bouton **Démarrer** de la barre du haut ou du dock 
 
 - **Recherche instantanée** : tapez n’importe où dans les réglages (ou appuyez sur **Ctrl+F**) pour filtrer toutes les sections par nom, option ou description. Le changement de section anime le contenu et le titre en glissant. Appuyez sur **Échap** pour effacer la recherche.
 - **Vitesses d’animation indépendantes** : dans **Animations**, réglez la **Vitesse générale** (ou **Désactivées**), puis ajustez séparément les fenêtres, le dock, ses icônes, le menu Démarrer, les panneaux et **Alt+Tab**. Le réglage **Auto** suit la vitesse générale.
-- **Vérificateur de mises à jour intégré** : dans **Général**, Taskless interroge discrètement **GitHub Releases** (`raph559/Taskless`, au maximum toutes les 6 heures, sans boucle d’interrogation) et affiche une notification discrète avec un lien direct vers les notes de version et l’installateur officiel dès qu’une nouvelle version stable est publiée.
+- **Vérificateur de mises à jour intégré** : dans **Général**, Taskless interroge discrètement **GitHub Releases** (`raph559/Taskless`, ou la page des versions si la limite de l’API GitHub est atteinte, au maximum toutes les 6 heures, sans boucle d’interrogation) et affiche une notification discrète avec un lien direct vers les notes de version et l’installateur officiel dès qu’une nouvelle version stable est publiée.
 
 ### Panneaux matériel détaillés (CPU, GPU, RAM, Réseau)
 

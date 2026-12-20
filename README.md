@@ -14,7 +14,7 @@
 
 ## Install and first run
 
-Download **[Taskless Setup for Windows 11 x64](https://github.com/raph559/Taskless/releases/download/v0.2.1/Taskless-Setup-0.2.1-x64.exe)** and run `Taskless-Setup-0.2.1-x64.exe`. The installer is unsigned and installs for your account without administrator rights. Open Taskless from the installer or the Start menu.
+Download **[Taskless Setup for Windows 11 x64](https://github.com/raph559/Taskless/releases/download/v0.3.0/Taskless-Setup-0.3.0-x64.exe)** and run `Taskless-Setup-0.3.0-x64.exe`. The installer is unsigned and installs for your account without administrator rights. Open Taskless from the installer or the Start menu.
 
 On **Your desktop**, choose whether to hide the Windows taskbar and which screens show Taskless. Hiding the Windows taskbar affects every screen, even if you only show Taskless on the main one.
 
