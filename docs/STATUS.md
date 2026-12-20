@@ -25,9 +25,15 @@ Last updated: 2026-12-20.
   `(255, 225, 149)` in BGRA8 and now renders at `(137, 99, 63)` through
   the full off-screen Stage switcher pipeline on WARP. Display changes
   clear and refresh cached Alt+Tab stills.
-- 320 workspace tests pass, Clippy (`--all-targets -D warnings`) and
+- Moving the pointer past the centre window's left or right edge in
+  Stage mode steps the carousel automatically toward that side
+  (480 ms near the centre down to 210 ms at the screen edge, clamped
+  to the row ends without wrapping), pauses when the pointer returns
+  to the centre, leaves the switcher, or keyboard/wheel/click input
+  takes over, and ignores the initial cursor position until moved.
+- 321 workspace tests pass, Clippy (`--all-targets -D warnings`) and
   the release build are clean. Relaunched on the live desktop via
-  Explorer; both taskbars hid, work areas matched and all initial
+  Explorer; both taskbars hid, work areas matched, and all initial
   Alt+Tab stills and closing ghosts captured cleanly on HDR.
 
 ## Tester feedback: pins, search, icons, speeds, settings (2026-12-20)

@@ -131,11 +131,24 @@ pub struct Switcher {
     /// once it has moved from there, not because the switcher appeared
     /// under it.
     pointer_start: Option<(i32, i32)>,
+    /// Stage only: active pointer auto-turn direction (true = right, false = left)
+    /// and its current repeat interval (ms), plus whether `WM_MOUSELEAVE` is armed.
+    turn_dir: Option<bool>,
+    turn_ms: u32,
+    tracking_leave: bool,
     text: Color,
     highlight: f32,
     _panel: Option<Glass>,
     _dim: Option<Glass>,
     _target: DesktopWindowTarget,
+}
+
+/// How the host should update the Stage auto-turn timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnTimer {
+    Keep,
+    Set(u32),
+    Stop,
 }
 
 impl Switcher {
@@ -286,6 +299,9 @@ impl Switcher {
             caption_format,
             order: Vec::new(),
             pointer_start: None,
+            turn_dir: None,
+            turn_ms: 0,
+            tracking_leave: false,
             text: config.theme.text,
             highlight,
             _panel: panel,
@@ -542,8 +558,45 @@ impl Switcher {
     }
 
     pub fn step(&mut self, gfx: &Gfx, forward: bool) -> Result<()> {
+        self.pause_turn();
         self.model.step(forward);
         self.apply(gfx)
+    }
+
+    fn can_step(&self, forward: bool) -> bool {
+        let len = self.model.entries.len();
+        if len <= 1 {
+            return false;
+        }
+        if forward {
+            self.model.selected + 1 < len
+        } else {
+            self.model.selected > 0
+        }
+    }
+
+    fn step_clamped(&mut self, gfx: &Gfx, forward: bool) -> Result<()> {
+        if !self.can_step(forward) {
+            return Ok(());
+        }
+        let next = if forward {
+            self.model.selected + 1
+        } else {
+            self.model.selected - 1
+        };
+        self.model.select(next);
+        self.apply(gfx)
+    }
+
+    /// Stops Stage auto-turning and ignores the pointer until it moves again
+    /// (after keyboard, wheel or click navigation).
+    pub fn pause_turn(&mut self) {
+        self.turn_dir = None;
+        let mut at = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut at);
+        }
+        self.pointer_start = Some((at.x - self.origin.0, at.y - self.origin.1));
     }
 
     /// The item under a point of the window (pixels): its first entry.
@@ -588,21 +641,73 @@ impl Switcher {
         Ok(())
     }
 
-    /// Select the hovered item. Stage waits for a click to prevent a
-    /// feedback loop when the carousel moves another window under the
-    /// pointer.
-    pub fn select_at(&mut self, gfx: &Gfx, x: i32, y: i32) -> Result<()> {
-        if self.model.style == Style::Stage {
-            return Ok(());
-        }
+    /// Select the hovered item (Cards/Icons), or turn the Stage carousel when
+    /// the pointer rests past the centre window's left or right edge.
+    pub fn select_at(&mut self, gfx: &Gfx, x: i32, y: i32) -> Result<TurnTimer> {
         if let Some((x0, y0)) = self.pointer_start {
             if (x - x0).abs() + (y - y0).abs() < 6 {
-                return Ok(());
+                return Ok(TurnTimer::Keep);
             }
             self.pointer_start = None;
         }
+        if self.model.style == Style::Stage {
+            if !self.tracking_leave {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                };
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut t);
+                }
+                self.tracking_leave = true;
+            }
+            let x_dip = (x as f32 - self.inset.0) / self.s;
+            let center_w = model::layout(&self.model, self.screen)
+                .items
+                .get(self.model.selected)
+                .map(|p| p.w)
+                .unwrap_or(self.screen.0 * size::STAGE_W);
+            let want = model::stage_turn_zone(
+                x_dip,
+                self.screen.0,
+                center_w,
+                self.model.selected,
+                self.model.entries.len(),
+            )
+            .map(|(fwd, raw_ms)| (fwd, Motion::AltTab.wait(raw_ms as u64).clamp(180, 700)));
+            return match (want, self.turn_dir) {
+                (None, Some(_)) => {
+                    self.turn_dir = None;
+                    Ok(TurnTimer::Stop)
+                }
+                (None, None) => Ok(TurnTimer::Keep),
+                (Some((forward, ms)), Some(cur)) if cur == forward => {
+                    // Keep the running timer undisturbed so smooth pointer
+                    // motion does not starve the next tick; pick up the new
+                    // speed when it fires.
+                    self.turn_ms = ms;
+                    Ok(TurnTimer::Keep)
+                }
+                (Some((forward, ms)), _) => {
+                    self.step_clamped(gfx, forward)?;
+                    if self.can_step(forward) {
+                        self.turn_dir = Some(forward);
+                        self.turn_ms = ms;
+                        Ok(TurnTimer::Set(ms))
+                    } else {
+                        self.turn_dir = None;
+                        Ok(TurnTimer::Stop)
+                    }
+                }
+            };
+        }
         let Some(e) = self.entry_at(x, y) else {
-            return Ok(());
+            return Ok(TurnTimer::Keep);
         };
         // Within the selected app (icons), the selection stays.
         let same = self.items.iter().any(|it| it.entries.contains(&e) && it.entries.contains(&self.model.selected));
@@ -610,10 +715,38 @@ impl Switcher {
             self.model.select(e);
             self.apply(gfx)?;
         }
-        Ok(())
+        Ok(TurnTimer::Keep)
+    }
+
+    /// Advances the Stage one step in the active pointer-turn direction.
+    pub fn on_turn_tick(&mut self, gfx: &Gfx) -> Result<TurnTimer> {
+        let Some(forward) = self.turn_dir else {
+            return Ok(TurnTimer::Stop);
+        };
+        if !self.can_step(forward) {
+            self.turn_dir = None;
+            return Ok(TurnTimer::Stop);
+        }
+        self.step_clamped(gfx, forward)?;
+        if self.can_step(forward) {
+            Ok(TurnTimer::Set(self.turn_ms))
+        } else {
+            self.turn_dir = None;
+            Ok(TurnTimer::Stop)
+        }
+    }
+
+    pub fn on_mouse_leave(&mut self) -> TurnTimer {
+        self.tracking_leave = false;
+        if self.turn_dir.take().is_some() {
+            TurnTimer::Stop
+        } else {
+            TurnTimer::Keep
+        }
     }
 
     pub fn select(&mut self, gfx: &Gfx, entry: usize) -> Result<()> {
+        self.pause_turn();
         self.model.select(entry);
         self.apply(gfx)
     }

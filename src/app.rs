@@ -180,6 +180,8 @@ const TIMER_SWITCH_GONE: usize = 62;
 const TIMER_DEMO_ALTTAB: usize = 63;
 /// The chosen window's still reached it: the window comes forward.
 const TIMER_SWITCH_LAND: usize = 66;
+/// Stage only: steps the carousel while the pointer rests past the centre window.
+const TIMER_SWITCH_TURN: usize = 67;
 /// The Start panel's search settled: its files are looked for.
 const TIMER_START_FILES: usize = 68;
 /// The Control Center has faded out: destroyed.
@@ -4478,6 +4480,7 @@ impl App {
                             }
                         }
                         TIMER_SWITCH_LAND => self.land_switch(),
+                        TIMER_SWITCH_TURN => self.on_switch_turn(),
                         TIMER_START_FILES => {
                             unsafe {
                                 let _ = KillTimer(Some(self.host), TIMER_START_FILES);
@@ -6860,6 +6863,9 @@ impl App {
             }
             SW_OPEN | SW_NEXT | SW_OPEN_BACK | SW_PREV => {
                 let forward = matches!(step, SW_OPEN | SW_NEXT);
+                if self.switcher.is_some() {
+                    self.set_switch_turn(crate::switcher::TurnTimer::Stop);
+                }
                 if let Some(s) = self.switcher.as_mut() {
                     if let Err(e) = s.step(&self.gfx, forward) {
                         crate::log!("switch: {e}");
@@ -7087,6 +7093,7 @@ impl App {
     }
 
     fn close_switcher(&mut self, restore_focus: bool) {
+        self.set_switch_turn(crate::switcher::TurnTimer::Stop);
         let Some(mut s) = self.switcher.take() else {
             return;
         };
@@ -7120,6 +7127,7 @@ impl App {
     /// `on_switch_copy`). The window comes forward at TIMER_SWITCH_LAND. A
     /// minimized one comes out of the dock at once.
     fn choose_switch(&mut self, chosen: Option<HWND>) {
+        self.set_switch_turn(crate::switcher::TurnTimer::Stop);
         let Some(w) = chosen else {
             self.close_switcher(true);
             return;
@@ -7358,17 +7366,33 @@ impl App {
             WM_MENUCHAR => return Some(Outcome::Done(LRESULT((MNC_CLOSE << 16) as isize))),
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR => {}
             WM_MOUSEMOVE => {
-                if let Some(s) = self.switcher.as_mut() {
-                    let _ = s.select_at(&self.gfx, x, y);
+                let timer = self
+                    .switcher
+                    .as_mut()
+                    .and_then(|s| s.select_at(&self.gfx, x, y).ok())
+                    .unwrap_or(crate::switcher::TurnTimer::Keep);
+                self.set_switch_turn(timer);
+                if timer != crate::switcher::TurnTimer::Keep {
+                    self.take_missing_still();
                 }
             }
+            WM_MOUSELEAVE => {
+                let timer = self
+                    .switcher
+                    .as_mut()
+                    .map(|s| s.on_mouse_leave())
+                    .unwrap_or(crate::switcher::TurnTimer::Stop);
+                self.set_switch_turn(timer);
+            }
             WM_MOUSEWHEEL => {
+                self.set_switch_turn(crate::switcher::TurnTimer::Stop);
                 if let Some(s) = self.switcher.as_mut() {
                     let _ = s.on_wheel(&self.gfx, (wp.0 >> 16) as i16);
                     self.take_missing_still();
                 }
             }
             WM_LBUTTONUP => {
+                self.set_switch_turn(crate::switcher::TurnTimer::Stop);
                 // The stage: a window beside the middle comes to it; the
                 // one in the middle is chosen.
                 if let Some(s) = self.switcher.as_mut()
@@ -7393,6 +7417,33 @@ impl App {
             _ => return None,
         }
         Some(Outcome::Done(LRESULT(0)))
+    }
+
+    fn set_switch_turn(&self, timer: crate::switcher::TurnTimer) {
+        use crate::switcher::TurnTimer;
+        unsafe {
+            match timer {
+                TurnTimer::Keep => {}
+                TurnTimer::Set(ms) => {
+                    SetTimer(Some(self.host), TIMER_SWITCH_TURN, ms, None);
+                }
+                TurnTimer::Stop => {
+                    let _ = KillTimer(Some(self.host), TIMER_SWITCH_TURN);
+                }
+            }
+        }
+    }
+
+    fn on_switch_turn(&mut self) {
+        use crate::switcher::TurnTimer;
+        let timer = match self.switcher.as_mut() {
+            Some(s) => s.on_turn_tick(&self.gfx).unwrap_or(TurnTimer::Stop),
+            None => TurnTimer::Stop,
+        };
+        self.set_switch_turn(timer);
+        if self.switcher.is_some() {
+            self.take_missing_still();
+        }
     }
 
     /// Debug demo: opens, steps forward every 600 ms, then cancels; it

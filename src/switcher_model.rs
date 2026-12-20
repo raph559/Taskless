@@ -411,6 +411,49 @@ pub fn stage_title_fade() -> String {
     format!("Clamp((frame.Scale.X - {STAGE_SCALE}) / (1.0 - {STAGE_SCALE}), 0.0, 1.0)")
 }
 
+/// Repeat intervals (ms) for pointer-driven Stage turning, from just beside
+/// the centre window to the screen's outer edge.
+pub const STAGE_TURN_SLOW_MS: f32 = 480.0;
+pub const STAGE_TURN_FAST_MS: f32 = 210.0;
+
+/// Pointer-driven rotation on the Stage: moving past the centre window's
+/// left or right edge returns `(forward, interval_ms)` while more windows
+/// remain in that direction, or `None` inside the centre zone or at the end.
+pub fn stage_turn_zone(
+    x: f32,
+    screen_w: f32,
+    center_w: f32,
+    selected: usize,
+    len: usize,
+) -> Option<(bool, u32)> {
+    if len <= 1 || screen_w <= 0.0 {
+        return None;
+    }
+    let cx = screen_w / 2.0;
+    let dead_half = (center_w / 2.0).clamp(screen_w * 0.18, screen_w * 0.30);
+    let left_edge = cx - dead_half;
+    let right_edge = cx + dead_half;
+    let (forward, depth) = if x < left_edge {
+        if selected == 0 {
+            return None;
+        }
+        (false, ((left_edge - x) / left_edge.max(1.0)).clamp(0.0, 1.0))
+    } else if x > right_edge {
+        if selected + 1 >= len {
+            return None;
+        }
+        (
+            true,
+            ((x - right_edge) / (screen_w - right_edge).max(1.0)).clamp(0.0, 1.0),
+        )
+    } else {
+        return None;
+    };
+    let ms =
+        (STAGE_TURN_SLOW_MS - (STAGE_TURN_SLOW_MS - STAGE_TURN_FAST_MS) * depth).round() as u32;
+    Some((forward, ms))
+}
+
 /// The order to draw `items` in, bottom first: lower `z` first, ties in
 /// their own order.
 pub fn draw_order(items: &[Placement]) -> Vec<usize> {
@@ -636,5 +679,28 @@ mod tests {
         let mut m = model(5, Style::Cards);
         m.select(2);
         assert_eq!(draw_order(&layout(&m, SCREEN).items), [0, 1, 3, 4, 2]);
+    }
+
+    #[test]
+    fn stage_turn_zone_is_quiet_in_centre_faster_at_edges_and_stops_at_ends() {
+        let sw = 2048.0;
+        let cw = sw * STAGE_W;
+        // Centre dead zone stays idle.
+        assert_eq!(stage_turn_zone(sw / 2.0, sw, cw, 3, 7), None);
+        assert_eq!(stage_turn_zone(sw / 2.0 - cw * 0.45, sw, cw, 3, 7), None);
+        assert_eq!(stage_turn_zone(sw / 2.0 + cw * 0.45, sw, cw, 3, 7), None);
+        // Right side steps forward, faster closer to the outer edge.
+        let (fwd_near, ms_near) = stage_turn_zone(sw * 0.76, sw, cw, 3, 7).unwrap();
+        let (fwd_far, ms_far) = stage_turn_zone(sw - 4.0, sw, cw, 3, 7).unwrap();
+        assert!(fwd_near && fwd_far);
+        assert!(ms_far < ms_near);
+        // Left side steps backward.
+        let (left_fwd, _) = stage_turn_zone(10.0, sw, cw, 3, 7).unwrap();
+        assert!(!left_fwd);
+        // Stops cleanly at the ends of the row instead of wrapping.
+        assert_eq!(stage_turn_zone(10.0, sw, cw, 0, 7), None);
+        assert_eq!(stage_turn_zone(sw - 10.0, sw, cw, 6, 7), None);
+        assert!(stage_turn_zone(sw - 10.0, sw, cw, 0, 7).is_some());
+        assert!(stage_turn_zone(10.0, sw, cw, 6, 7).is_some());
     }
 }
