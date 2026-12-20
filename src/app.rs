@@ -1239,6 +1239,7 @@ impl App {
         win::memory_mark("bars drawn");
         self.schedule_clock();
         self.apply_animation_settings();
+        self.detect_fullscreen();
         self.ensure_flights();
         self.apply_admin_setting(false);
         self.set_search_shortcut(self.config.general.search_shortcut);
@@ -3371,13 +3372,14 @@ impl App {
         }
         // New bars and docks start shown; screens may have changed.
         self.recheck_fullscreen();
+        let kept: Vec<isize> = self.fullscreen.keys().copied().collect();
+        self.detect_fullscreen();
         let foreground = unsafe { GetForegroundWindow() };
-        if !foreground.is_invalid() {
-            self.check_fullscreen(foreground);
-        }
-        let keys: Vec<isize> = self.fullscreen.keys().copied().collect();
-        for key in keys {
-            self.apply_fullscreen(key);
+        self.check_fullscreen(foreground);
+        for key in kept {
+            if self.fullscreen.contains_key(&key) {
+                self.apply_fullscreen(key);
+            }
         }
         unsafe {
             SetTimer(Some(self.host), TIMER_WORKAREA, 300, None);
@@ -3640,8 +3642,10 @@ impl App {
     /// and back once nothing is under it.
     fn update_dodge(&mut self) {
         // Moves of the window in front (maximize, snap, drag) land here.
-        self.remember_frame(unsafe { GetForegroundWindow() });
+        let fg = unsafe { GetForegroundWindow() };
+        self.remember_frame(fg);
         self.observe_foreground();
+        self.check_fullscreen(fg);
         // The same window changes can change what sits under the top bar:
         // check now, and again once opening animations have finished.
         self.match_bars(false);
@@ -4914,13 +4918,62 @@ impl App {
             return;
         };
         self.fullscreen_ignored = 0;
-        let raw = front.0 as isize;
+        self.remember_fullscreen(front);
+        self.enter_fullscreen(monitor, front, "started");
+    }
+
+    fn remember_fullscreen(&mut self, window: HWND) {
+        let raw = window.0 as isize;
         self.fullscreen_known.retain(|w| *w != raw);
         self.fullscreen_known.push(raw);
         if self.fullscreen_known.len() > 8 {
             self.fullscreen_known.remove(0);
         }
-        self.enter_fullscreen(monitor, front, "started");
+    }
+
+    /// Finds borderless full-screen windows already covering a display when
+    /// Taskless starts or rebuilds (Windows does not replay `ABN_FULLSCREENAPP`
+    /// for apps that were already full screen). Only the topmost visible,
+    /// unminimized app window on each display is considered.
+    fn detect_fullscreen(&mut self) {
+        let own_pid = std::process::id();
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        unsafe {
+            let Ok(mut w) = GetTopWindow(None) else {
+                return;
+            };
+            loop {
+                if !self.is_own_window(w)
+                    && crate::shell::tracker::is_app_window(w, own_pid)
+                    && !IsIconic(w).as_bool()
+                {
+                    let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+                    if (ex & click_through) != click_through {
+                        let monitor = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+                        let key = monitor.0 as isize;
+                        if seen.insert(key)
+                            && !self.fullscreen.contains_key(&key)
+                            && is_borderless_fullscreen(w, monitor, own_pid)
+                        {
+                            found.push((monitor, w));
+                        }
+                    }
+                }
+                let Ok(next) = GetWindow(w, GW_HWNDNEXT) else {
+                    break;
+                };
+                if next.is_invalid() {
+                    break;
+                }
+                w = next;
+            }
+        }
+        for (monitor, w) in found {
+            self.remember_fullscreen(w);
+            self.enter_fullscreen(monitor, w, "already running");
+        }
     }
 
     /// Windows says full screen ended: on each screen, the app stays
@@ -5072,22 +5125,38 @@ impl App {
     /// window may also cover the display, so coverage alone is
     /// insufficient.
     fn check_fullscreen(&mut self, foreground: HWND) {
+        if foreground.is_invalid() || self.is_own_window(foreground) {
+            return;
+        }
         let monitor = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) };
         let key = monitor.0 as isize;
-        match self.fullscreen.get(&key) {
-            Some(&w) if w != foreground && !fills_monitor(foreground, monitor) => {
-                let why = format!(
-                    "{} came to the front without covering the screen",
-                    window_label(foreground)
-                );
-                self.leave_fullscreen(key, &why);
+        match self.fullscreen.get(&key).copied() {
+            Some(w) if w != foreground => {
+                if !fills_monitor(foreground, monitor) {
+                    let why = format!(
+                        "{} came to the front without covering the screen",
+                        window_label(foreground)
+                    );
+                    self.leave_fullscreen(key, &why);
+                } else if self.fullscreen_known.contains(&(foreground.0 as isize))
+                    || is_borderless_fullscreen(foreground, monitor, std::process::id())
+                {
+                    self.remember_fullscreen(foreground);
+                    self.enter_fullscreen(monitor, foreground, "switched");
+                }
             }
             Some(_) => {}
             None => {
-                if self.fullscreen_known.contains(&(foreground.0 as isize))
-                    && fills_monitor(foreground, monitor)
-                {
-                    self.enter_fullscreen(monitor, foreground, "again, back in front");
+                let known = self.fullscreen_known.contains(&(foreground.0 as isize))
+                    && fills_monitor(foreground, monitor);
+                if known || is_borderless_fullscreen(foreground, monitor, std::process::id()) {
+                    self.remember_fullscreen(foreground);
+                    let why = if known {
+                        "again, back in front"
+                    } else {
+                        "borderless full screen"
+                    };
+                    self.enter_fullscreen(monitor, foreground, why);
                 }
             }
         }
@@ -10076,6 +10145,56 @@ fn fills_monitor(hwnd: HWND, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -
     near(r.left, m.left) && near(r.top, m.top) && near(r.right, m.right) && near(r.bottom, m.bottom)
 }
 
+/// Whether a window's style, extended style, and raw rectangle identify a
+/// borderless full-screen window covering `monitor` (not a maximized,
+/// captioned, or click-through layered overlay window).
+fn is_fullscreen_frame(zoomed: bool, style: u32, ex_style: u32, win: RECT, monitor: RECT) -> bool {
+    let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+    if monitor.right <= monitor.left
+        || monitor.bottom <= monitor.top
+        || zoomed
+        || (style & WS_CAPTION.0) == WS_CAPTION.0
+        || (ex_style & click_through) == click_through
+    {
+        return false;
+    }
+    let near = |a: i32, b: i32| (a - b).abs() <= 1;
+    near(win.left, monitor.left)
+        && near(win.top, monitor.top)
+        && near(win.right, monitor.right)
+        && near(win.bottom, monitor.bottom)
+}
+
+/// Whether `hwnd` is a visible, unminimized, uncloaked app window covering
+/// `monitor` in borderless full screen.
+fn is_borderless_fullscreen(
+    hwnd: HWND,
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    own_pid: u32,
+) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    if !crate::shell::tracker::is_app_window(hwnd, own_pid) {
+        return false;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut win = RECT::default();
+    unsafe {
+        if IsIconic(hwnd).as_bool()
+            || GetWindowRect(hwnd, &mut win).is_err()
+            || !GetMonitorInfoW(monitor, &mut info).as_bool()
+        {
+            return false;
+        }
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        is_fullscreen_frame(zoomed, style, ex_style, win, info.rcMonitor)
+    }
+}
+
 /// Whether `hwnd` is shown and covers all of `monitor` (a full-screen
 /// app does; a maximized window leaves the top bar's strip).
 fn covers_monitor(hwnd: HWND, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
@@ -10238,5 +10357,78 @@ mod tests {
         assert!(hold.holds(0));
         hold.button_dock = None;
         assert!(!hold.holds(0));
+    }
+
+    #[test]
+    fn fullscreen_frame_distinguishes_borderless_from_maximized_and_overlays() {
+        use super::{
+            WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+            is_fullscreen_frame,
+        };
+        use windows::Win32::Foundation::RECT;
+
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let borderless_style = WS_VISIBLE.0 | WS_CLIPSIBLINGS.0;
+        let popup_style = WS_VISIBLE.0 | WS_POPUP.0;
+
+        // Exact borderless game window and ±1 px popup full-screen window.
+        assert!(is_fullscreen_frame(false, borderless_style, 0, mon, mon));
+        assert!(is_fullscreen_frame(
+            false,
+            popup_style,
+            0,
+            RECT {
+                left: -1,
+                top: 0,
+                right: 2561,
+                bottom: 1440,
+            },
+            mon,
+        ));
+
+        // Maximized windows (even without caption) must not match.
+        assert!(!is_fullscreen_frame(true, borderless_style, 0, mon, mon));
+        // Standard captioned windows must not match even if sized to the monitor.
+        assert!(!is_fullscreen_frame(
+            false,
+            borderless_style | WS_CAPTION.0,
+            0,
+            mon,
+            mon,
+        ));
+        // Click-through layered overlays must not match.
+        assert!(!is_fullscreen_frame(
+            false,
+            popup_style,
+            WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0,
+            mon,
+            mon,
+        ));
+        // Windows leaving the top bar strip or resized smaller must not match.
+        assert!(!is_fullscreen_frame(
+            false,
+            borderless_style,
+            0,
+            RECT {
+                left: 0,
+                top: 38,
+                right: 2560,
+                bottom: 1440,
+            },
+            mon,
+        ));
+        // Empty monitor rectangle must not match.
+        assert!(!is_fullscreen_frame(
+            false,
+            borderless_style,
+            0,
+            RECT::default(),
+            RECT::default(),
+        ));
     }
 }

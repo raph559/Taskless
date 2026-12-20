@@ -2,6 +2,27 @@
 
 Last updated: 2026-12-20.
 
+## Borderless full-screen detection on startup and focus (2026-12-20)
+
+- Windows does not replay `ABN_FULLSCREENAPP` when Taskless starts or
+  rebuilds while a borderless full-screen app is already running, and
+  `check_fullscreen` previously required the window to be in
+  `fullscreen_known` before hiding the top bar and dock.
+- `App::detect_fullscreen` now inspects the topmost visible, unminimized,
+  non-click-through app window on each display during `App::start` and
+  `App::rebuild` and enters full-screen mode if it is a borderless
+  full-screen frame (`!IsZoomed`, no `WS_CAPTION`, raw `GetWindowRect`
+  within ±1 px of `rcMonitor`).
+- `App::check_fullscreen` (invoked on foreground changes and foreground
+  move/resize updates) now also detects unannounced borderless
+  full-screen windows, remembers them, and updates the tracked window
+  when switching directly between full-screen apps.
+- 328 workspace tests pass, Clippy (`--all-targets -D warnings`) and
+  the release build are clean. Verified live on relaunch while a
+  borderless full-screen game was already open on the primary display:
+  the primary top bar and dock hid automatically while the secondary
+  display stayed active.
+
 ## Settings page transitions and shell-band tray recovery (2026-12-20)
 
 - Switching sections (or entering/leaving search results) in
