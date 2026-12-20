@@ -1137,9 +1137,15 @@ impl TopBar {
             win::capture_rows(r.left, r.top, width, SAMPLE_ROWS)
                 .map(|block| win::column_medians(&block, width as usize, SAMPLE_ROWS as usize))
         });
-        self.raw_background = row.as_deref().map(win::median_color);
-        let tone = self.raw_background.and_then(tone);
-        let fingerprint = row.as_deref().map(|px| {
+        let raw_bg = row.as_deref().map(win::median_color);
+        self.raw_background = raw_bg;
+        let tone = raw_bg.and_then(tone);
+        let filtered = row.zip(raw_bg).map(|(mut px, background)| {
+            keep_background(&mut px, background);
+            smooth_grain(&mut px);
+            (px, background)
+        });
+        let fingerprint = filtered.as_ref().map(|(px, _)| {
             let ratio = tone.map_or(1.0, |t| t.gain / t.white);
             fingerprint(px) ^ ratio.to_bits() as u64
         });
@@ -1147,11 +1153,8 @@ impl TopBar {
             return Ok(false);
         }
         self.shown_row = fingerprint;
-        let text = match row {
-            Some(mut px) => {
-                let background = win::median_color(&px);
-                keep_background(&mut px, background);
-                smooth_grain(&mut px);
+        let text = match filtered {
+            Some((mut px, background)) => {
                 if let Some(tone) = tone {
                     tone.apply(&mut px);
                 }
@@ -1700,13 +1703,134 @@ fn fingerprint(px: &[u8]) -> u64 {
         })
 }
 
+fn color_diff(a: &[u8], b: &[u8; 3]) -> i32 {
+    (a[0] as i32 - b[0] as i32).abs()
+        + (a[1] as i32 - b[1] as i32).abs()
+        + (a[2] as i32 - b[2] as i32).abs()
+}
+
+struct RowComplexity {
+    /// Adjacent block-median transitions with L1 diff >= 8.
+    steps: usize,
+    /// Consecutive runs departing by L1 > 14 from their anchor color.
+    segments: usize,
+    /// Distinct greedy color clusters (L1 radius 18) across block medians.
+    clusters: usize,
+    /// Fraction of blocks covered by the two largest color clusters.
+    top2_coverage: f32,
+    /// Non-monotonic clamped L1 variation across block medians.
+    excess: i32,
+    /// Blocks whose intra-block interquartile L1 spread is >= 15.
+    noisy_blocks: usize,
+    blocks: usize,
+}
+
+/// Summarises a row's macroscopic color variation using per-block medians
+/// (which ignore 1–2 px dividers and thin glyph stems) plus intra-block
+/// interquartile spread (which catches high-frequency textures).
+fn row_complexity(pixels: &[[u8; 4]]) -> Option<RowComplexity> {
+    if pixels.len() < 64 {
+        return None;
+    }
+    let block_size = (pixels.len() / 80).clamp(8, 48);
+    let count = pixels.len() / block_size;
+    let mut medians = Vec::with_capacity(count);
+    let mut sb = Vec::with_capacity(block_size);
+    let mut sg = Vec::with_capacity(block_size);
+    let mut sr = Vec::with_capacity(block_size);
+    let mut noisy_blocks = 0usize;
+    let mid = block_size / 2;
+    let q1 = block_size / 4;
+    let q3 = (block_size * 3) / 4;
+
+    for b in 0..count {
+        sb.clear();
+        sg.clear();
+        sr.clear();
+        for p in &pixels[b * block_size..(b + 1) * block_size] {
+            sb.push(p[0]);
+            sg.push(p[1]);
+            sr.push(p[2]);
+        }
+        sb.sort_unstable();
+        sg.sort_unstable();
+        sr.sort_unstable();
+        medians.push([sb[mid], sg[mid], sr[mid]]);
+        let iqr = (sb[q3] - sb[q1]) as i32 + (sg[q3] - sg[q1]) as i32 + (sr[q3] - sr[q1]) as i32;
+        if iqr >= 15 {
+            noisy_blocks += 1;
+        }
+    }
+
+    let mut steps = 0usize;
+    let mut ch_sum = [0i32; 3];
+    for pair in medians.windows(2) {
+        if color_diff(&pair[0], &pair[1]) >= 8 {
+            steps += 1;
+        }
+        for c in 0..3 {
+            ch_sum[c] += (pair[1][c] as i32 - pair[0][c] as i32).abs().min(18);
+        }
+    }
+    let first = medians[0];
+    let last = medians[count - 1];
+    let excess = (0..3)
+        .map(|c| (ch_sum[c] - (last[c] as i32 - first[c] as i32).abs()).max(0))
+        .sum();
+
+    let mut segments = 1usize;
+    let mut anchor = first;
+    for &m in &medians[1..] {
+        if color_diff(&m, &anchor) > 14 {
+            segments += 1;
+            anchor = m;
+        }
+    }
+
+    let mut centers: Vec<([u8; 3], usize)> = Vec::new();
+    for &m in &medians {
+        if let Some((_, n)) = centers.iter_mut().find(|(c, _)| color_diff(&m, c) <= 18) {
+            *n += 1;
+        } else {
+            centers.push((m, 1));
+        }
+    }
+    centers.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+    let top2 = centers.iter().take(2).map(|(_, n)| *n).sum::<usize>();
+
+    Some(RowComplexity {
+        steps,
+        segments,
+        clusters: centers.len(),
+        top2_coverage: top2 as f32 / count as f32,
+        excess,
+        noisy_blocks,
+        blocks: count,
+    })
+}
+
+/// Multi-color artwork/wallpapers or pervasive high-frequency textures
+/// spanning the title bar (distinct from solid bars, 2–3 pane splits,
+/// localized tabs/icons, and monotonic gradients).
+fn is_multicolor_artwork(c: &RowComplexity) -> bool {
+    (c.clusters >= 5 && c.top2_coverage < 0.75 && c.excess >= 160)
+        || (c.blocks >= 8 && c.noisy_blocks * 4 >= c.blocks)
+}
+
+/// Residual banded/wavy/high-frequency texture left after foreground removal.
+fn is_textured_backdrop(c: &RowComplexity) -> bool {
+    (c.steps >= 5 && c.excess >= 120)
+        || (c.segments >= 10 && c.excess >= 150)
+        || (c.blocks >= 8 && c.noisy_blocks * 4 >= c.blocks)
+}
+
 /// Turns a captured row into a clean background: stretches of pixels far
 /// from the dominant color (a tab, an icon, text reaching that row) take
-/// that color. Everything else stays exactly as on screen, so gradients
-/// continue into the bar, and so do divider lines: a run of far pixels one
-/// or two wide is a line running down the window, kept as it is. (A blur
-/// used to soften the replaced runs; it only made thin lines look smeared,
-/// and the kept pixels are close enough to the background not to need it.)
+/// that color, along with their anti-aliased halos and moderate-contrast
+/// bounded tab islands. Busy textured or illustrated titlebars collapse to
+/// the uniform dominant color instead of stretching into vertical stripes.
+/// Clean solid bars, gentle gradients, 2–3 pane splits and lone 1–2 px
+/// dividers continue into the bar untouched.
 pub fn keep_background(px: &mut [u8], background: Color) {
     const FAR: i32 = 36;
     const LINE: usize = 2;
@@ -1715,12 +1839,30 @@ pub fn keep_background(px: &mut [u8], background: Color) {
     /// its toolbar's text against the bar, and the stems ran down the bar
     /// as streaks.
     const CLUSTER: usize = 10;
+    /// Maximum width of an anti-aliased edge or neon border beside a tab.
+    const HALO: usize = 10;
+    /// L1 distance from `bg` still counted as clean background next to a tab.
+    const HALO_TOL: i32 = 10;
+    /// Minimum L1 departure and peak for a moderate-contrast interior tab.
+    const TAB_TOL: i32 = 14;
+    const TAB_PEAK: i32 = 16;
+    /// Consecutive clean background pixels required on both sides of a
+    /// moderate-contrast interior tab (protects multi-pane splits).
+    const FLANK: usize = 4;
+
     let bg = [background.b, background.g, background.r];
     let pixels = px.as_chunks_mut::<4>().0;
-    let far: Vec<bool> = pixels
-        .iter()
-        .map(|p| (0..3).map(|i| (p[i] as i32 - bg[i] as i32).abs()).sum::<i32>() > FAR)
-        .collect();
+    let len = pixels.len();
+    let orig: Vec<[u8; 4]> = pixels.to_vec();
+
+    if row_complexity(&orig).is_some_and(|c| is_multicolor_artwork(&c)) {
+        for p in pixels.iter_mut() {
+            p[..3].copy_from_slice(&bg);
+        }
+        return;
+    }
+
+    let far: Vec<bool> = orig.iter().map(|p| color_diff(p, &bg) > FAR).collect();
     let mut runs = Vec::new();
     let mut x = 0;
     while x < far.len() {
@@ -1737,10 +1879,83 @@ pub fn keep_background(px: &mut [u8], background: Color) {
     for (i, &(start, end)) in runs.iter().enumerate() {
         let near_left = i > 0 && start - runs[i - 1].1 <= CLUSTER;
         let near_right = runs.get(i + 1).is_some_and(|n| n.0 - end <= CLUSTER);
-        if end - start > LINE || near_left || near_right {
+        let wide = end - start > LINE;
+        if wide || near_left || near_right {
             for p in &mut pixels[start..end] {
                 p[..3].copy_from_slice(&bg);
             }
+            // Trim anti-aliased borders/glow adjacent to a wide tab only when
+            // they settle back to clean background within HALO pixels, so an
+            // adjacent sidebar pane is never eroded.
+            if wide {
+                let mut lo = start;
+                while lo > 0 && start - lo < HALO && color_diff(&orig[lo - 1], &bg) > HALO_TOL {
+                    lo -= 1;
+                }
+                if lo > 0 && color_diff(&orig[lo - 1], &bg) <= HALO_TOL {
+                    for p in &mut pixels[lo..start] {
+                        p[..3].copy_from_slice(&bg);
+                    }
+                }
+                let mut hi = end;
+                while hi < len && hi - end < HALO && color_diff(&orig[hi], &bg) > HALO_TOL {
+                    hi += 1;
+                }
+                if hi < len && color_diff(&orig[hi], &bg) <= HALO_TOL {
+                    for p in &mut pixels[end..hi] {
+                        p[..3].copy_from_slice(&bg);
+                    }
+                }
+            }
+        }
+    }
+
+    // Suppress moderate-contrast interior tabs (<= FAR from bg) that are
+    // strictly flanked by clean background on both original sides; sidebars
+    // touch a window edge and multi-pane steps do not return to bg on both
+    // sides, while gentle gradients ramp far more slowly than HALO pixels.
+    let mut x = 0;
+    while x < len {
+        if color_diff(&pixels[x], &bg) > TAB_TOL {
+            let start = x;
+            let mut peak = 0;
+            while x < len && color_diff(&pixels[x], &bg) > TAB_TOL {
+                peak = peak.max(color_diff(&pixels[x], &bg));
+                x += 1;
+            }
+            let end = x;
+            let width = end - start;
+            if width > LINE && width <= len * 2 / 5 && peak >= TAB_PEAK && start > 0 && end < len {
+                let mut lo = start;
+                while lo > 0 && start - lo < HALO && color_diff(&orig[lo - 1], &bg) > HALO_TOL {
+                    lo -= 1;
+                }
+                let left_clean = lo >= FLANK
+                    && orig[lo - FLANK..lo]
+                        .iter()
+                        .all(|p| color_diff(p, &bg) <= HALO_TOL);
+                let mut hi = end;
+                while hi < len && hi - end < HALO && color_diff(&orig[hi], &bg) > HALO_TOL {
+                    hi += 1;
+                }
+                let right_clean = len - hi >= FLANK
+                    && orig[hi..hi + FLANK]
+                        .iter()
+                        .all(|p| color_diff(p, &bg) <= HALO_TOL);
+                if left_clean && right_clean {
+                    for p in &mut pixels[lo..hi] {
+                        p[..3].copy_from_slice(&bg);
+                    }
+                }
+            }
+        } else {
+            x += 1;
+        }
+    }
+
+    if row_complexity(pixels).is_some_and(|c| is_textured_backdrop(&c)) {
+        for p in pixels.iter_mut() {
+            p[..3].copy_from_slice(&bg);
         }
     }
 }
@@ -1754,6 +1969,9 @@ pub fn smooth_grain(px: &mut [u8]) {
     const RADIUS: usize = 32;
     /// Summed B+G+R difference still counted as the same surface.
     const NEAR: i32 = 24;
+    if px.as_chunks::<4>().0.windows(2).all(|w| w[0] == w[1]) {
+        return;
+    }
     let near = |a: &[u8; 4], b: &[u8; 4]| {
         (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum::<i32>() <= NEAR
     };
@@ -1893,6 +2111,215 @@ mod tests {
         }
         keep_background(&mut px, Color::rgba(30, 30, 35, 255));
         assert!(px[99 * 4] > px[0]);
+    }
+
+    #[test]
+    fn wallpapered_titlebar_flattens_instead_of_streaking() {
+        // Illustrated browser tab-bar wallpaper: multiple chromatic regions
+        // (dark espresso, grey-mauve gap, bright pink active tab, warm orange,
+        // crimson, sakura highlights, busy right-side detail) that previously
+        // oscillated across FAR and produced vertical barcode stripes.
+        let mut px = Vec::with_capacity(2000 * 4);
+        for x in 0..2000 {
+            let (r, g, b) = match x {
+                0..=210 => (34, 26, 24),
+                211..=305 => (38, 32, 29),
+                306..=440 => (32, 27, 24),
+                441..=640 => (162, 92, 82),
+                641..=750 => (31, 27, 24),
+                751..=1120 => (80, 48, 30),
+                1121..=1340 => (54, 29, 28),
+                1341..=1450 => (42, 34, 38),
+                1451..=1700 => (90, 50, 43),
+                1701..=1790 => (65, 36, 36),
+                1791..=1860 => (38, 25, 24),
+                1861..=1940 => (60, 33, 33),
+                _ => (45, 28, 25),
+            };
+            px.extend_from_slice(&[b, g, r, 255]);
+        }
+        let bg = win::median_color(&px);
+        keep_background(&mut px, bg);
+        smooth_grain(&mut px);
+        for (x, p) in px.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!((p[2], p[1], p[0]), (bg.r, bg.g, bg.b), "stripe at x={x}");
+        }
+    }
+
+    #[test]
+    fn low_contrast_and_high_freq_textured_wallpapers_flatten() {
+        // Every band stays within FAR (36) of the median, yet 16 vertical
+        // color shifts across the row would turn into muted vertical stripes.
+        let palette = [
+            (28u8, 32u8, 42u8),
+            (40, 30, 36),
+            (32, 38, 34),
+            (44, 34, 30),
+            (26, 30, 38),
+            (38, 28, 42),
+        ];
+        let mut banded = Vec::with_capacity(1920 * 4);
+        for x in 0..1920 {
+            let (r, g, b) = palette[(x / 110) % palette.len()];
+            banded.extend_from_slice(&[b, g, r, 255]);
+        }
+        let bg = win::median_color(&banded);
+        keep_background(&mut banded, bg);
+        smooth_grain(&mut banded);
+        assert!(
+            banded
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| (p[2], p[1], p[0]) == (bg.r, bg.g, bg.b))
+        );
+
+        // High-frequency textured foliage/stripes alternating faster than the
+        // block width must also flatten rather than aliasing past block medians.
+        let mut fine = Vec::with_capacity(1920 * 4);
+        for x in 0..1920 {
+            let (r, g, b) = if (x / 8) % 2 == 0 {
+                (28, 26, 26)
+            } else {
+                (44, 34, 32)
+            };
+            fine.extend_from_slice(&[b, g, r, 255]);
+        }
+        let bg = win::median_color(&fine);
+        keep_background(&mut fine, bg);
+        smooth_grain(&mut fine);
+        assert!(
+            fine.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| (p[2], p[1], p[0]) == (bg.r, bg.g, bg.b))
+        );
+    }
+
+    #[test]
+    fn wide_active_tab_with_antialiased_edges_does_not_streak() {
+        // 1920 px clean 2-pane window: dark sidebar (0..260), 1 px divider at
+        // 260, dark main tab strip (261..1920) with a 280 px bright pink
+        // active tab (500..780) and 5 px anti-aliased rounded borders on each
+        // side. The active tab and its halo must disappear while the sidebar
+        // and divider stay sharp.
+        let mut px = Vec::with_capacity(1920 * 4);
+        for x in 0..1920usize {
+            let (r, g, b) = if x < 260 {
+                (22, 22, 24)
+            } else if x == 260 {
+                (64, 64, 68)
+            } else if (500..780).contains(&x) {
+                (205, 112, 108)
+            } else if (495..500).contains(&x) {
+                let f = (x - 494) as f32 / 6.0;
+                (
+                    (32.0 + 173.0 * f) as u8,
+                    (28.0 + 84.0 * f) as u8,
+                    (28.0 + 80.0 * f) as u8,
+                )
+            } else if (780..785).contains(&x) {
+                let f = (785 - x) as f32 / 6.0;
+                (
+                    (32.0 + 173.0 * f) as u8,
+                    (28.0 + 84.0 * f) as u8,
+                    (28.0 + 80.0 * f) as u8,
+                )
+            } else {
+                (32, 28, 28)
+            };
+            px.extend_from_slice(&[b, g, r, 255]);
+        }
+        let bg = win::median_color(&px);
+        assert_eq!((bg.r, bg.g, bg.b), (32, 28, 28));
+        keep_background(&mut px, bg);
+        smooth_grain(&mut px);
+        let out = px.as_chunks::<4>().0;
+        for (x, p) in out[490..790].iter().enumerate() {
+            assert_eq!(
+                (p[2], p[1], p[0]),
+                (32, 28, 28),
+                "tab or halo leaked at x={}",
+                490 + x
+            );
+        }
+        assert_eq!((out[260][2], out[260][1], out[260][0]), (64, 64, 68));
+        assert_eq!((out[100][2], out[100][1], out[100][0]), (22, 22, 24));
+    }
+
+    #[test]
+    fn moderate_contrast_wide_active_tab_and_borders_become_background() {
+        // A 300 px moderate-contrast active tab (L1 = 26 <= FAR) framed by
+        // 2 px neon borders on a clean dark tab strip must collapse cleanly.
+        let mut px = Vec::with_capacity(1920 * 4);
+        for x in 0..1920usize {
+            let (r, g, b) = if (448..450).contains(&x) || (750..752).contains(&x) {
+                (220, 100, 100)
+            } else if (450..750).contains(&x) {
+                (44, 35, 35)
+            } else {
+                (32, 28, 28)
+            };
+            px.extend_from_slice(&[b, g, r, 255]);
+        }
+        let bg = win::median_color(&px);
+        keep_background(&mut px, bg);
+        smooth_grain(&mut px);
+        for (x, p) in px.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!((p[2], p[1], p[0]), (32, 28, 28), "tab leaked at x={x}");
+        }
+    }
+
+    #[test]
+    fn multi_pane_ui_and_full_width_gradients_survive() {
+        // 3-pane layout (like Discord: rail + channel list + main chat).
+        let mut panes = Vec::with_capacity(1920 * 4);
+        for x in 0..1920usize {
+            let (r, g, b) = if x < 72 {
+                (30, 31, 34)
+            } else if x < 312 {
+                (43, 45, 49)
+            } else {
+                (49, 51, 56)
+            };
+            panes.extend_from_slice(&[b, g, r, 255]);
+        }
+        let bg = win::median_color(&panes);
+        keep_background(&mut panes, bg);
+        smooth_grain(&mut panes);
+        let out = panes.as_chunks::<4>().0;
+        assert_eq!((out[180][2], out[180][1], out[180][0]), (43, 45, 49));
+        assert_eq!((out[1000][2], out[1000][1], out[1000][0]), (49, 51, 56));
+
+        // Full-width gentle linear gradient.
+        let mut grad = Vec::with_capacity(1920 * 4);
+        for x in 0..1920usize {
+            let r = (25 + (25 * x) / 1920) as u8;
+            let g = (28 + (15 * x) / 1920) as u8;
+            let b = (35 + (15 * x) / 1920) as u8;
+            grad.extend_from_slice(&[b, g, r, 255]);
+        }
+        let bg = win::median_color(&grad);
+        keep_background(&mut grad, bg);
+        smooth_grain(&mut grad);
+        let out = grad.as_chunks::<4>().0;
+        assert!(out[1919][2] > out[0][2] + 15);
+
+        // Full-width gentle arched Mica gradient.
+        let mut arch = Vec::with_capacity(1920 * 4);
+        for x in 0..1920usize {
+            let t = (std::f32::consts::PI * x as f32 / 1920.0).sin();
+            let r = (25.0 + 16.0 * t) as u8;
+            let g = (28.0 + 16.0 * t) as u8;
+            let b = (35.0 + 16.0 * t) as u8;
+            arch.extend_from_slice(&[b, g, r, 255]);
+        }
+        let bg = win::median_color(&arch);
+        keep_background(&mut arch, bg);
+        smooth_grain(&mut arch);
+        let out = arch.as_chunks::<4>().0;
+        assert!(out[960][2] > out[0][2] + 10);
+        assert!(out[960][2] > out[1919][2] + 10);
     }
 
     #[test]
