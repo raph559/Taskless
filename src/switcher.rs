@@ -1,9 +1,11 @@
 //! The Alt+Tab switcher on screen (design:
 //! docs/superpowers/specs/2026-12-17-alt-tab-design.md). A window over the
-//! work area of one monitor, topmost, never activated: the keyboard hook
-//! drives it (src/shell/winkey.rs). Its visuals go where the style's
-//! layout (src/switcher_model.rs) puts them, and implicit animations glide
-//! them there with a little overshoot, so a run of Tabs retargets the
+//! work area of one monitor (whole monitor for Stage), topmost; takes the
+//! foreground focus when opened interactively so games and raw-input apps
+//! stop receiving pointer and keyboard input behind it, while the keyboard
+//! hook drives navigation (src/shell/winkey.rs). Its visuals go where the
+//! style's layout (src/switcher_model.rs) puts them, and implicit animations
+//! glide them there with a little overshoot, so a run of Tabs retargets the
 //! motion instead of queueing it.
 //!
 //! - Cards: window stills in a glass panel, the app's icon over each
@@ -96,6 +98,10 @@ impl Caption {
 
 pub struct Switcher {
     pub hwnd: HWND,
+    /// The foreground window before the switcher took focus (restored on cancel).
+    pub previous: Option<HWND>,
+    /// Whether this switcher took foreground focus.
+    pub activated: bool,
     model: Model,
     /// The work area, in DIPs, the window's top left corner (screen
     /// pixels) and pixels per DIP.
@@ -145,6 +151,8 @@ impl Switcher {
         icons: Vec<Option<IconImage>>,
         stills: &Stills,
         monitor: HMONITOR,
+        previous: Option<HWND>,
+        activate: bool,
     ) -> Result<Self> {
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
@@ -165,7 +173,7 @@ impl Switcher {
         // avoid a hard edge. Keep Stage windows inside the work area.
         let area = if model.style == Style::Stage { info.rcMonitor } else { work };
         let inset = ((work.left - area.left) as f32, (work.top - area.top) as f32);
-        let hwnd = crate::win::create_peek_window(class, area)?;
+        let hwnd = crate::win::create_switcher_window(class, area, activate)?;
         let (target, root) = gfx.target(hwnd)?;
         let c = &gfx.compositor;
         let highlight = config.theme.glass_highlight;
@@ -259,6 +267,8 @@ impl Switcher {
 
         let mut this = Self {
             hwnd,
+            previous,
+            activated: false,
             model,
             screen,
             origin: (area.left, area.top),
@@ -738,10 +748,21 @@ impl Switcher {
         if let Some(dim) = &self._dim {
             dim.frame.StartAnimation(h!("Opacity"), &last)?;
         }
-        unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.hwnd, false);
+        // When activated, keep the window enabled until the chosen window
+        // actually takes foreground at landing; disabling a foreground window
+        // immediately hands focus back to the previous app during the fade.
+        if !self.activated {
+            self.disable();
         }
         Ok(Ok(()))
+    }
+
+    pub fn disable(&self) {
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.hwnd, false);
+            }
+        }
     }
 
     /// Whether `frame` (screen pixels) is mostly on the switcher's screen.

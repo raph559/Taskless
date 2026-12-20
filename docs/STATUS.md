@@ -2,6 +2,34 @@
 
 Last updated: 2026-12-20.
 
+## Alt+Tab focus and HDR window captures (2026-12-20)
+
+- The Alt+Tab switcher now takes foreground focus when opened
+  interactively (leaving debug demos non-activating) so full-screen
+  games and raw-input apps stop reacting to pointer and stray key input
+  behind the overlay. Cancelling with Escape, clicking outside the items
+  or selecting the previous window restores focus to it; clicking
+  another window closes the switcher without stealing focus back.
+  Elevated foreground windows hand off through the admin helper when
+  running. While an opening animation plays, the switcher stays enabled
+  until the chosen window takes focus, and auto-minimizing windows do
+  not trigger a genie behind the switcher.
+- Window snapshots (src/snapshot.rs, used by Alt+Tab stills and copies,
+  dock previews and closing ghosts) and genie captures (src/fly.rs) now
+  capture in FP16 with their off-screen helper placed nearest to an HDR
+  display whenever HDR is enabled, scaling linear scRGB by the display's
+  SDR white level and converting scRGB to sRGB in Direct2D before
+  drawing into the 8-bit composition surface. Previously, 8-bit WGC
+  captures clipped HDR windows above 80 nits (1.0 scRGB): on a 480-nit
+  SDR-white display, a 120/60/24-nit scRGB swapchain window captured as
+  `(255, 225, 149)` in BGRA8 and now renders at `(137, 99, 63)` through
+  the full off-screen Stage switcher pipeline on WARP. Display changes
+  clear and refresh cached Alt+Tab stills.
+- 320 workspace tests pass, Clippy (`--all-targets -D warnings`) and
+  the release build are clean. Relaunched on the live desktop via
+  Explorer; both taskbars hid, work areas matched and all initial
+  Alt+Tab stills and closing ghosts captured cleanly on HDR.
+
 ## Tester feedback: pins, search, icons, speeds, settings (2026-12-20)
 
 - A pin made from an updater's shortcut holds its app's windows. Checked

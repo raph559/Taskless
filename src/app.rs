@@ -3073,6 +3073,7 @@ impl App {
             || self.osd.as_ref().is_some_and(|o| o.hwnd == hwnd)
             || self.settings.as_ref().is_some_and(|s| s.hwnd == hwnd)
             || self.switcher.as_ref().is_some_and(|s| s.hwnd == hwnd)
+            || self.closing_switchers.iter().any(|s| s.hwnd == hwnd)
     }
 
     fn clock_text(&self) -> String {
@@ -3206,7 +3207,7 @@ impl App {
             if !new.alt_tab.taskless() {
                 // Its session ended with the setting: nothing will close it.
                 self.pending_switch = None;
-                self.close_switcher();
+                self.close_switcher(true);
             }
         }
         if !quick {
@@ -3328,6 +3329,16 @@ impl App {
 
     fn rebuild(&mut self, reason: Rebuild) {
         self.close_search(true);
+        if reason == Rebuild::Displays {
+            self.close_switcher(true);
+            self.stills.clear();
+            self.still_queue.clear();
+            self.size_stills();
+            if self.config.alt_tab.taskless() {
+                let windows: Vec<HWND> = self.tracker.windows.iter().map(|w| w.hwnd).collect();
+                self.queue_stills(windows);
+            }
+        }
         self.update_bars(Some(reason));
         self.build_docks();
         self.displays.changed(self.host);
@@ -3723,7 +3734,7 @@ impl App {
             && object == OBJID_WINDOW.0
             && child == CHILDID_SELF as i32
         {
-            if self.flights_on() && !self.is_own_window(hwnd) {
+            if self.flights_on() && !self.is_own_window(hwnd) && self.switcher.is_none() {
                 self.fly_to_dock(hwnd);
             } else if self.hold.as_ref().is_some_and(|h| h.window == hwnd) {
                 // Shown by the callback, and no flight to take it down.
@@ -4742,10 +4753,27 @@ impl App {
         if self.switcher.as_ref().is_some_and(|p| p.hwnd == hwnd) {
             return self.handle_switcher(msg, wp, lp);
         }
-        // A press on the bar or a dock closes an open menu (they never take
-        // the focus, so the menu is not told otherwise).
+        if self.closing_switchers.iter().any(|p| p.hwnd == hwnd) {
+            return match msg {
+                WM_NCHITTEST => done(HTTRANSPARENT as isize),
+                WM_MENUCHAR => done((MNC_CLOSE << 16) as isize),
+                WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR => {
+                    done(0)
+                }
+                _ => None,
+            };
+        }
+        // A press on the bar or a dock closes an open menu or switcher (they
+        // never take the focus, so the open panel is not told otherwise).
         if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && self.menu.is_some() {
             self.close_menu(false);
+        }
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+            && self.switcher.is_some()
+        {
+            crate::shell::winkey::end_session();
+            self.pending_switch = None;
+            self.close_switcher(false);
         }
         match msg {
             WM_MOUSEACTIVATE => return done(MA_NOACTIVATE as isize),
@@ -6807,7 +6835,12 @@ impl App {
                     return;
                 }
                 let icons = entries.iter().map(|e| e.hwnd).zip(icons).collect();
-                let front = unsafe { GetForegroundWindow() }.0 as isize;
+                let front_hwnd = unsafe { GetForegroundWindow() };
+                let previous = (!front_hwnd.is_invalid()
+                    && (!self.is_own_window(front_hwnd)
+                        || self.settings.as_ref().is_some_and(|s| s.hwnd == front_hwnd)))
+                    .then_some(front_hwnd);
+                let front = front_hwnd.0 as isize;
                 let in_front = entries[0].hwnd == front;
                 let mut model = crate::switcher_model::Model::new(entries, style);
                 if step == SW_OPEN_BACK {
@@ -6817,7 +6850,12 @@ impl App {
                     // most recent one is the one to go back to.
                     model.select(0);
                 }
-                self.pending_switch = Some((model, icons, std::time::Instant::now()));
+                self.pending_switch = Some(PendingSwitch {
+                    model,
+                    icons,
+                    since: std::time::Instant::now(),
+                    previous,
+                });
                 unsafe { SetTimer(Some(self.host), TIMER_SWITCH_SHOW, SWITCH_SHOW_MS, None) };
             }
             SW_OPEN | SW_NEXT | SW_OPEN_BACK | SW_PREV => {
@@ -6827,9 +6865,9 @@ impl App {
                         crate::log!("switch: {e}");
                     }
                     self.take_missing_still();
-                } else if let Some((m, _, _)) = self.pending_switch.as_mut() {
+                } else if let Some(pending) = self.pending_switch.as_mut() {
                     // Tabbing on before it showed: show it now.
-                    m.step(forward);
+                    pending.model.step(forward);
                     unsafe {
                         let _ = KillTimer(Some(self.host), TIMER_SWITCH_SHOW);
                     }
@@ -6842,9 +6880,9 @@ impl App {
                 }
                 let target = match (&self.switcher, &self.pending_switch) {
                     (Some(s), _) => s.selected(),
-                    (None, Some((m, _, _))) => {
+                    (None, Some(pending)) => {
                         self.counters.switch_quick += 1;
-                        m.selected_entry().map(|e| HWND(e.hwnd as _))
+                        pending.model.selected_entry().map(|e| HWND(e.hwnd as _))
                     }
                     _ => None,
                 };
@@ -6856,7 +6894,7 @@ impl App {
                     let _ = KillTimer(Some(self.host), TIMER_SWITCH_SHOW);
                 }
                 self.pending_switch = None;
-                self.close_switcher();
+                self.close_switcher(true);
             }
             _ => {}
         }
@@ -6885,7 +6923,13 @@ impl App {
 
     /// Shows the switcher with the windows Alt+Tab gathered.
     fn show_switcher(&mut self) {
-        let Some((model, icons_by_window, since)) = self.pending_switch.take() else {
+        let Some(PendingSwitch {
+            model,
+            icons: icons_by_window,
+            since,
+            previous,
+        }) = self.pending_switch.take()
+        else {
             return;
         };
         // The icons in the model's order (the icons style groups an app's
@@ -6897,6 +6941,7 @@ impl App {
             .collect();
         let style = model.style;
         let count = model.entries.len();
+        let activate = self.demo_alttab.is_none();
         let monitor = unsafe {
             use windows::Win32::Graphics::Gdi::*;
             if self.demo_alttab.is_some() {
@@ -6918,6 +6963,8 @@ impl App {
             icons,
             &self.stills,
             monitor,
+            previous,
+            activate,
         ) {
             Ok(s) => {
                 crate::log!(
@@ -6926,15 +6973,54 @@ impl App {
                     built.elapsed().as_secs_f32() * 1000.0
                 );
                 self.counters.switch_openings += 1;
-                // The selected window's still, fresh; then those missing.
-                if let Some(w) = s.selected().filter(|_| !self.capture_busy()) {
-                    self.stills.take(&self.gfx, w, self.host, WM_APP_SWITCH_STILL);
+                // Refresh the selected window and the one we just left; then
+                // capture any windows that have no still yet.
+                if !self.capture_busy() {
+                    if let Some(w) = s.selected() {
+                        self.stills.take(&self.gfx, w, self.host, WM_APP_SWITCH_STILL);
+                    }
+                    if let Some(prev) = previous
+                        && Some(prev) != s.selected()
+                        && s.windows().contains(&(prev.0 as isize))
+                    {
+                        self.stills.take(&self.gfx, prev, self.host, WM_APP_SWITCH_STILL);
+                    }
                 }
                 let windows: Vec<HWND> = s.windows().into_iter().map(|h| HWND(h as _)).collect();
                 self.switcher = Some(s);
+                if activate {
+                    self.activate_switcher();
+                }
                 self.queue_stills(windows);
             }
             Err(e) => crate::log!("switch: {e}"),
+        }
+    }
+
+    /// Gives the open switcher foreground focus so games and raw-input apps
+    /// release the pointer and stop reacting behind it.
+    fn activate_switcher(&mut self) {
+        let Some((hwnd, previous)) = self.switcher.as_ref().map(|s| (s.hwnd, s.previous)) else {
+            return;
+        };
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                if previous.is_some_and(apps::is_elevated)
+                    && crate::shell::elevated::bring_forward(hwnd)
+                {
+                    // Taken from the elevated window via the admin helper.
+                } else {
+                    crate::shell::winkey::nudge();
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            if GetForegroundWindow() == hwnd {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+                if let Some(s) = self.switcher.as_mut() {
+                    s.activated = true;
+                }
+            }
         }
     }
 
@@ -7000,10 +7086,19 @@ impl App {
         }
     }
 
-    fn close_switcher(&mut self) {
+    fn close_switcher(&mut self, restore_focus: bool) {
         let Some(mut s) = self.switcher.take() else {
             return;
         };
+        if restore_focus
+            && s.activated
+            && let Some(prev) = s.previous
+            && unsafe { GetForegroundWindow() == s.hwnd && IsWindow(Some(prev)).as_bool() }
+            && (unsafe { IsIconic(prev).as_bool() }
+                || !unsafe { SetForegroundWindow(prev).as_bool() })
+        {
+            apps::activate(prev);
+        }
         if s.begin_close(&self.gfx).is_err() {
             s.destroy();
             return;
@@ -7026,21 +7121,27 @@ impl App {
     /// minimized one comes out of the dock at once.
     fn choose_switch(&mut self, chosen: Option<HWND>) {
         let Some(w) = chosen else {
-            self.close_switcher();
+            self.close_switcher(true);
             return;
         };
-        // An admin window in front: the admin helper brings it forward, at once.
-        let front = unsafe { GetForegroundWindow() };
-        // Selecting the foreground window dismisses the switcher without an
-        // activation animation.
+        let previous = self
+            .switcher
+            .as_ref()
+            .and_then(|s| s.previous)
+            .unwrap_or_else(|| unsafe { GetForegroundWindow() });
+        // Selecting the window that was already in front dismisses the
+        // switcher and restores focus to it without an activation animation.
         #[cfg(debug_assertions)]
         let front_ok = self.demo_alttab_front;
         #[cfg(not(debug_assertions))]
         let front_ok = false;
-        if w == front && !front_ok {
-            self.close_switcher();
+        if w == previous && !front_ok {
+            self.close_switcher(true);
             return;
         }
+        // An admin window still in front (switcher could not take focus from
+        // it): the admin helper brings the choice forward at once.
+        let front = unsafe { GetForegroundWindow() };
         let elevated = apps::is_elevated(front);
         let minimized = unsafe { IsIconic(w) }.as_bool();
         if self.switcher.is_some() {
@@ -7080,11 +7181,28 @@ impl App {
                 }
             }
         }
-        self.close_switcher();
+        // Hand focus directly to the chosen window before disabling the
+        // switcher so Windows does not bounce focus back to the previous app.
+        let closing = self.switcher.take();
         // No capture may run as the window comes forward (a genie
         // captures it too).
         self.stills.cancel_taking();
         self.switch_to(w);
+        if let Some(mut s) = closing {
+            if s.begin_close(&self.gfx).is_err() {
+                s.destroy();
+            } else {
+                self.closing_switchers.push(s);
+                unsafe {
+                    SetTimer(
+                        Some(self.host),
+                        TIMER_SWITCH_GONE,
+                        Motion::AltTab.wait(crate::switcher::CLOSE_MS as u64 * 3 / 2),
+                        None,
+                    );
+                }
+            }
+        }
     }
 
     /// Starts taking the chosen window's copy, full size, for its opening
@@ -7149,10 +7267,11 @@ impl App {
         if let Some(w) = self.switch_landing.take() {
             self.stills.cancel_taking();
             self.switch_to(w);
-            if let Some(s) = self.closing_switchers.last_mut()
-                && let Err(e) = s.drop_copy(&self.gfx)
-            {
-                crate::log!("switch: {e}");
+            if let Some(s) = self.closing_switchers.last_mut() {
+                s.disable();
+                if let Err(e) = s.drop_copy(&self.gfx) {
+                    crate::log!("switch: {e}");
+                }
             }
         }
     }
@@ -7202,13 +7321,13 @@ impl App {
                 {
                     let left = s.len();
                     if left <= 1 {
-                        self.close_switcher();
+                        self.close_switcher(true);
                     } else if let Err(e) = s.remove(&self.gfx, &self.stills, hwnd) {
                         crate::log!("switch: {e}");
                     }
                 }
-                if let Some((m, _, _)) = self.pending_switch.as_mut() {
-                    m.remove(hwnd.0 as isize);
+                if let Some(pending) = self.pending_switch.as_mut() {
+                    pending.model.remove(hwnd.0 as isize);
                 }
             }
             _ => {}
@@ -7219,7 +7338,25 @@ impl App {
     fn handle_switcher(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Outcome> {
         let (x, y) = (x_lparam(lp), y_lparam(lp));
         match msg {
-            WM_MOUSEACTIVATE => return Some(Outcome::Done(LRESULT(MA_NOACTIVATE as isize))),
+            WM_MOUSEACTIVATE => {
+                let mode = if self.demo_alttab.is_some() {
+                    MA_NOACTIVATE
+                } else {
+                    MA_ACTIVATE
+                };
+                return Some(Outcome::Done(LRESULT(mode as isize)));
+            }
+            WM_ACTIVATE if wp.0 & 0xFFFF == WA_INACTIVE as usize => {
+                if self.switcher.as_ref().is_some_and(|s| s.activated) {
+                    crate::shell::winkey::end_session();
+                    self.pending_switch = None;
+                    self.close_switcher(false);
+                }
+            }
+            // Swallow keys while focused so stray presses never reach a game
+            // behind the switcher and Alt+key never triggers Windows's beep.
+            WM_MENUCHAR => return Some(Outcome::Done(LRESULT((MNC_CLOSE << 16) as isize))),
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR => {}
             WM_MOUSEMOVE => {
                 if let Some(s) = self.switcher.as_mut() {
                     let _ = s.select_at(&self.gfx, x, y);
@@ -9801,12 +9938,13 @@ fn window_aspect(w: HWND) -> f32 {
 }
 
 /// An Alt+Tab before its switcher shows: the windows, their apps' icons,
-/// and when it came.
-type PendingSwitch = (
-    crate::switcher_model::Model,
-    HashMap<isize, Option<crate::icon::IconImage>>,
-    std::time::Instant,
-);
+/// when it came, and the window that held focus beforehand.
+struct PendingSwitch {
+    model: crate::switcher_model::Model,
+    icons: HashMap<isize, Option<crate::icon::IconImage>>,
+    since: std::time::Instant,
+    previous: Option<HWND>,
+}
 
 #[cfg(test)]
 mod tests {

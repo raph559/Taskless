@@ -276,6 +276,34 @@ pub fn create_peek_window(class: PCWSTR, r: RECT) -> Result<HWND> {
     }
 }
 
+/// A borderless, always-on-top window for the Alt+Tab switcher. When
+/// `activate` is true it can take the focus so games and raw-input apps stop
+/// receiving mouse and keyboard input behind it; debug demos pass false.
+pub fn create_switcher_window(class: PCWSTR, r: RECT, activate: bool) -> Result<HWND> {
+    let r = placed(r);
+    let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    if !activate {
+        ex |= WS_EX_NOACTIVATE;
+    }
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        CreateWindowExW(
+            ex,
+            class,
+            w!("Taskless Switcher"),
+            WS_POPUP,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+    }
+}
+
 /// The settings window: a normal top-level window (it takes the focus,
 /// shows in Alt+Tab, is not topmost) whose client area covers it all
 /// (`WM_NCCALCSIZE`), so DWM gives it Windows 11's rounded corners and
@@ -481,6 +509,28 @@ mod tests {
         }
         let c = median_color(&px);
         assert_eq!((c.r, c.g, c.b), (20, 20, 20));
+    }
+
+    #[test]
+    fn switcher_window_only_sets_noactivate_when_requested() {
+        unsafe extern "system" fn plain(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        let class = w!("TasklessSwitcherFlagTest");
+        let _ = register_class(class, Some(plain));
+        let off = RECT { left: 12_000, top: 0, right: 12_200, bottom: 200 };
+        let focused = create_switcher_window(class, off, true).expect("activating switcher");
+        let passive = create_switcher_window(class, off, false).expect("non-activating switcher");
+        let ex_focused = unsafe { GetWindowLongPtrW(focused, GWL_EXSTYLE) as u32 };
+        let ex_passive = unsafe { GetWindowLongPtrW(passive, GWL_EXSTYLE) as u32 };
+        unsafe {
+            let _ = DestroyWindow(focused);
+            let _ = DestroyWindow(passive);
+        }
+        assert_eq!(ex_focused & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(ex_passive & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(ex_focused & WS_EX_TOPMOST.0, 0);
+        assert_ne!(ex_focused & WS_EX_TOOLWINDOW.0, 0);
     }
 }
 
