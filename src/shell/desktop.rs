@@ -96,14 +96,12 @@ impl Grid {
         (((self.cell.0 * s + 0.01) as i32).max(1), ((self.cell.1 * s + 0.01) as i32).max(1))
     }
 
-    /// Columns and rows of a screen.
+    /// Whole columns and rows of a screen. Explorer keeps no icon on a row
+    /// cut by the work area's end.
     fn size(&self, screen: usize) -> (i32, i32) {
         let (w, h) = self.cell(screen);
         let r = self.works[screen];
-        (
-            ((r.right - r.left) / w).max(1),
-            ((r.bottom - r.top) as f32 / h as f32).round().max(1.0) as i32,
-        )
+        (((r.right - r.left) / w).max(1), ((r.bottom - r.top) / h).max(1))
     }
 
     fn cell_of(&self, icon: &Icon) -> Option<Cell> {
@@ -167,12 +165,21 @@ impl Grid {
         (a.x - b.x).abs() as f32 <= self.cell.0 / 3.0 && (a.y - b.y).abs() as f32 <= self.cell.1 / 3.0
     }
 
+    /// Whether an icon at `at` is where `cell` has it: there, or where it
+    /// makes room (`place`).
+    fn holds(&self, cell: &Cell, place: &Icon, at: POINT) -> bool {
+        self.same(place.at, at) || self.same(self.point_of(cell), at)
+    }
+
     /// The icons of `shown` that are not where `cells` has them, where
     /// they go.
     fn astray(&self, cells: &[Cell], shown: &[Icon]) -> Vec<Icon> {
-        self.places(cells)
-            .into_iter()
-            .filter(|want| shown.iter().any(|i| i.name == want.name && !self.same(i.at, want.at)))
+        let places = self.places(cells);
+        cells
+            .iter()
+            .zip(places)
+            .filter(|(c, place)| shown.iter().any(|i| i.name == c.name && !self.holds(c, place, i.at)))
+            .map(|(_, place)| place)
             .collect()
     }
 
@@ -187,7 +194,7 @@ impl Grid {
                 let kept = cells
                     .iter()
                     .zip(&places)
-                    .find(|(c, p)| c.name == icon.name && self.same(p.at, icon.at))
+                    .find(|(c, p)| c.name == icon.name && self.holds(c, p, icon.at))
                     .map(|(c, _)| c.clone());
                 kept.or_else(|| self.cell_of(icon))
             })
@@ -629,8 +636,7 @@ mod tests {
         // 330 pixels reserved: 7 rows left, the last two icons of the left
         // screen had their row below.
         let g = grid(330, (74.4, 100.0));
-        assert_eq!(g.size(1), (25, 8));
-        let g = grid(380, (74.4, 100.0));
+        assert_eq!(g.size(1), (25, 7));
         let cells = g0.updated(&[], &i0);
         let places = g.places(&cells);
         let rows = g.size(1).1;
@@ -642,6 +648,9 @@ mod tests {
         cells_taken.sort();
         cells_taken.dedup();
         assert_eq!(cells_taken.len(), places.len(), "two icons in one cell");
+        // An icon Explorer does keep further down is not moved for that.
+        let low: Vec<Icon> = cells.iter().map(|c| Icon { name: c.name.clone(), at: g.point_of(c) }).collect();
+        assert!(g.astray(&cells, &low).is_empty());
         // Remembered there, they still belong where they came from...
         assert_eq!(g.updated(&cells, &places), cells);
         assert_eq!(g0.places(&g.updated(&cells, &places)), i0);
