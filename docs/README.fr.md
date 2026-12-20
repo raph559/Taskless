@@ -14,7 +14,7 @@
 
 ## Installation
 
-Téléchargez **[l’installateur pour Windows 11 x64](https://github.com/raph559/Taskless/releases/download/v0.2.0/Taskless-Setup-0.2.0-x64.exe)** et lancez `Taskless-Setup-0.2.0-x64.exe`. L’installateur est non signé. L’installation se fait pour votre compte, sans droits administrateur. Ouvrez Taskless à la fin de l’installation ou depuis le menu Démarrer.
+Téléchargez **[l’installateur pour Windows 11 x64](https://github.com/raph559/Taskless/releases/download/v0.2.1/Taskless-Setup-0.2.1-x64.exe)** et lancez `Taskless-Setup-0.2.1-x64.exe`. L’installateur est non signé. L’installation se fait pour votre compte, sans droits administrateur. Ouvrez Taskless à la fin de l’installation ou depuis le menu Démarrer.
 
 Dans **Votre bureau**, choisissez où afficher Taskless et si vous souhaitez masquer la barre des tâches Windows. Le masquage s’applique à tous les écrans, même si vous affichez Taskless sur l’écran principal uniquement.
 

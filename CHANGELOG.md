@@ -1,12 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
+- Alt+Tab takes foreground focus so full-screen games stop reacting to the
+  pointer and stray keys behind the switcher, and restores focus when
+  cancelled.
+- Window previews (Alt+Tab, dock previews, closing ghosts and genie flights)
+  capture in FP16 scaled to the display's SDR white level on HDR screens so
+  bright windows no longer blow out.
+- Moving the pointer past the centre window in Alt+Tab Stage steps the
+  carousel automatically toward that side.
+- Pressing **Win** over a full-screen app and clicking a dock icon now
+  activates or launches the app instead of closing the dock on mouse-down.
 - Set the speed of each kind of animation under **Animations**: windows,
   the dock coming up, its icons, the Start menu, panels and Alt+Tab. Each
   follows the general speed until you move its slider.
 - Type in the settings window to find a setting by its name or by what it
-  does. Cards have titles, and settings that have no effect are hidden.
+  does. Cards have titles, settings that have no effect are hidden, and
+  switching sections animates the page and title.
 - Edit the Start menu's search like any text field: caret, selection,
   Ctrl+A, copy, paste and the mouse.
 - Apps pinned from an updater's shortcut no longer appear twice while open.
@@ -14,7 +25,8 @@
 - Desktop icons go back to their place after Taskless starts, quits or the
   resolution changes.
 - Hide the Windows taskbar, and give windows its space, when Windows keeps
-  it above other windows after sign-in.
+  it above other windows after sign-in, and reclaim tray icon routing once
+  Explorer leaves a shell band.
 - The output volume slider follows the pointer directly, and the media
   player leaves the Control Center when nothing is playing.
 
