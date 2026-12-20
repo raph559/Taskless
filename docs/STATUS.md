@@ -2,6 +2,24 @@
 
 Last updated: 2026-12-20.
 
+## Settings page transitions and shell-band tray recovery (2026-12-20)
+
+- Switching sections (or entering/leaving search results) in
+  src/settings.rs now animates both the page content and section title
+  with directional vertical slide and opacity fade (150 ms out, 240 ms
+  in, scaled by `Motion::Panels`) while keeping the close button fixed.
+  Typing subsequent search characters updates results in place without
+  re-triggering the transition. Verified off-screen with `--shot`.
+- Opening Windows' native Start/Search flyout raises Explorer's
+  `Shell_TrayWnd` from `ZBID_DESKTOP` (band 1) into `ZBID_IMMERSIVE_MOGO`
+  (band 6) on `EVENT_OBJECT_UNCLOAKED` and drops it back to band 1 on
+  `EVENT_OBJECT_CLOAKED`. Previously, `trayhost::raise` broadcast
+  `TaskbarCreated` even when blocked behind band 6 and never waited to
+  reclaim first place. The tray host now tracks displacement, skips
+  futile broadcasts while blocked, logs the blocking band, uses bounded
+  one-shot startup retries (1.5 / 3.5 / 7 s) and reclaims automatically
+  on `EVENT_OBJECT_CLOAKED` / `EVENT_SYSTEM_FOREGROUND`.
+
 ## Full-screen dock clicks with Start open (2026-12-20)
 
 - Pressing the Windows key over a full-screen app raises Start and that

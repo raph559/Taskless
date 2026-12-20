@@ -79,12 +79,63 @@ struct Host {
     repeats: u64,
     /// Times Explorer's window had gone back in front of this one.
     retakes: u64,
+    /// Explorer's taskbar currently sits in a higher shell band above this
+    /// window; broadcast `TaskbarCreated` once first place is reclaimed.
+    displaced: bool,
+    /// Bounded one-shot retries already armed for the current displacement.
+    retries: usize,
     /// Each window's taskbar progress: state and value.
     progress: HashMap<u32, (u32, u32)>,
     /// What was last sent per window: progress (state, value in steps of
     /// 1/200) and a hash of the overlay icon.
     progress_sent: HashMap<u32, (u32, u32)>,
     overlay_sent: HashMap<u32, u64>,
+}
+
+/// Bounded one-shot retry while Explorer's taskbar sits in a higher shell band.
+const TIMER_RETRY: usize = 1;
+const RETRY_MS: [u32; 3] = [1500, 3500, 7000];
+
+/// Result of trying to put the tray host ahead of Explorer's `Shell_TrayWnd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Raise {
+    /// Already first and still first.
+    Kept,
+    /// Was behind Explorer (now or since an earlier blocked attempt) and is
+    /// first again.
+    Reclaimed,
+    /// Still behind Explorer (e.g. Explorer is in a shell z-order band).
+    Blocked,
+}
+
+fn raise_outcome(was_displaced: bool, was_first: bool, is_first: bool) -> Raise {
+    if !is_first {
+        Raise::Blocked
+    } else if was_displaced || !was_first {
+        Raise::Reclaimed
+    } else {
+        Raise::Kept
+    }
+}
+
+/// Returns the next one-shot retry delay when blocked, or `None` once the
+/// bounded schedule is exhausted (later WinEvents still trigger `WM_RAISE`).
+fn next_retry_ms(retries: usize) -> Option<u32> {
+    RETRY_MS.get(retries).copied()
+}
+
+/// Reads a window's z-order band (`GetWindowBand`, undocumented user32 API)
+/// for diagnostics when `FindWindow` still returns Explorer's taskbar.
+fn window_band(hwnd: HWND) -> Option<u32> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type GetWindowBandFn = unsafe extern "system" fn(HWND, *mut u32) -> BOOL;
+    unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let sym = GetProcAddress(user32, s!("GetWindowBand"))?;
+        let f: GetWindowBandFn = std::mem::transmute(sym);
+        let mut band = 0u32;
+        f(hwnd, &mut band).as_bool().then_some(band)
+    }
 }
 
 /// What the taskbar list (`ITaskbarList3`) sends the taskband, found
@@ -214,9 +265,13 @@ pub fn run(pipe: isize, parent: u32, icon_px: u32) -> i32 {
         ) {
             HOST.with(|h| h.borrow_mut().notify = notify.0 as isize);
         }
-        let _ = raise(window);
-        // Running apps add their icons again on this, now to this window.
-        broadcast(taskbar_created);
+        match raise(window) {
+            Raise::Blocked => schedule_retry(window),
+            Raise::Kept | Raise::Reclaimed => {
+                // Running apps add their icons again on this, now to this window.
+                broadcast(taskbar_created);
+            }
+        }
         crate::log!("tray host: running, forwarding to Explorer's taskbar {explorer:?}");
 
         let mut msg = MSG::default();
@@ -275,10 +330,10 @@ fn explorer_tray() -> Option<HWND> {
 }
 
 /// Puts this window first among topmost windows, where `FindWindow` looks
-/// first. Returns whether it had lost that place (icon calls went to
-/// Explorer alone meanwhile). Logs if it is still not the one found.
-fn raise(window: HWND) -> bool {
-    let lost = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default() != window;
+/// first. Only returns `Raise::Reclaimed` when first place is actually held
+/// again, so `TaskbarCreated` is never broadcast while Explorer is still first.
+fn raise(window: HWND) -> Raise {
+    let was_first = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default() == window;
     unsafe {
         let _ = SetWindowPos(
             window,
@@ -289,12 +344,61 @@ fn raise(window: HWND) -> bool {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        let found = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
-        if found != window {
-            crate::log!("tray host: FindWindow still returns {found:?}, not this window");
+    }
+    let found = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
+    let is_first = found == window;
+    let was_displaced = HOST.with(|h| h.borrow().displaced);
+    let outcome = raise_outcome(was_displaced, was_first, is_first);
+    match outcome {
+        Raise::Blocked => {
+            HOST.with(|h| h.borrow_mut().displaced = true);
+            if !was_displaced {
+                match window_band(found) {
+                    Some(band) => crate::log!(
+                        "tray host: FindWindow still returns {found:?} (band {band}), waiting to reclaim"
+                    ),
+                    None => crate::log!(
+                        "tray host: FindWindow still returns {found:?}, waiting to reclaim"
+                    ),
+                }
+            }
+        }
+        Raise::Reclaimed => {
+            HOST.with(|h| {
+                let mut h = h.borrow_mut();
+                h.displaced = false;
+                h.retries = 0;
+            });
+            unsafe {
+                let _ = KillTimer(Some(window), TIMER_RETRY);
+            }
+            if was_displaced {
+                crate::log!("tray host: reclaimed first place from Explorer's taskbar");
+            }
+        }
+        Raise::Kept => {
+            unsafe {
+                let _ = KillTimer(Some(window), TIMER_RETRY);
+            }
         }
     }
-    lost
+    outcome
+}
+
+fn schedule_retry(window: HWND) {
+    let delay = HOST.with(|h| {
+        let mut h = h.borrow_mut();
+        let delay = next_retry_ms(h.retries);
+        if delay.is_some() {
+            h.retries += 1;
+        }
+        delay
+    });
+    if let Some(ms) = delay {
+        unsafe {
+            SetTimer(Some(window), TIMER_RETRY, ms, None);
+        }
+    }
 }
 
 fn broadcast(message: u32) {
@@ -466,19 +570,45 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 // Explorer restarted: its new taskbar may now be found
                 // first. Take the place back, and ask apps again.
                 crate::log!("tray host: Explorer restarted");
-                HOST.with(|h| h.borrow_mut().explorer = 0);
+                HOST.with(|h| {
+                    let mut h = h.borrow_mut();
+                    h.explorer = 0;
+                    h.retries = 0;
+                });
                 let _ = explorer();
-                let _ = raise(hwnd);
-                broadcast(taskbar_created);
+                if raise(hwnd) == Raise::Blocked {
+                    schedule_retry(hwnd);
+                } else {
+                    broadcast(taskbar_created);
+                }
             }
             LRESULT(0)
         }
         WM_RAISE => {
-            if raise(hwnd) {
-                // Calls made while Explorer's window was first went to it
-                // alone: ask apps for their icons again to catch up.
-                HOST.with(|h| h.borrow_mut().retakes += 1);
-                broadcast(taskbar_created);
+            HOST.with(|h| h.borrow_mut().retries = 0);
+            match raise(hwnd) {
+                Raise::Reclaimed => {
+                    // Calls made while Explorer's window was first went to it
+                    // alone: ask apps for their icons again to catch up.
+                    HOST.with(|h| h.borrow_mut().retakes += 1);
+                    broadcast(taskbar_created);
+                }
+                Raise::Blocked => schedule_retry(hwnd),
+                Raise::Kept => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_RETRY => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_RETRY);
+            }
+            match raise(hwnd) {
+                Raise::Reclaimed => {
+                    HOST.with(|h| h.borrow_mut().retakes += 1);
+                    broadcast(taskbar_created);
+                }
+                Raise::Blocked => schedule_retry(hwnd),
+                Raise::Kept => {}
             }
             LRESULT(0)
         }
@@ -783,5 +913,24 @@ mod tests {
             let (wp, lp) = pack(r);
             assert_eq!(unpack(wp, lp), r);
         }
+    }
+
+    #[test]
+    fn raise_waits_while_blocked_and_reclaims_once_first_again() {
+        // Healthy: already first and still first -> no broadcast.
+        assert_eq!(raise_outcome(false, true, true), Raise::Kept);
+        // Explorer moved to band 6: blocked, do not claim reclaim yet.
+        assert_eq!(raise_outcome(false, false, false), Raise::Blocked);
+        assert_eq!(raise_outcome(true, false, false), Raise::Blocked);
+        // Explorer drops back to band 1: even if `was_first` became true
+        // before `SetWindowPos`, `was_displaced` still triggers reclaim.
+        assert_eq!(raise_outcome(true, true, true), Raise::Reclaimed);
+        assert_eq!(raise_outcome(true, false, true), Raise::Reclaimed);
+        assert_eq!(raise_outcome(false, false, true), Raise::Reclaimed);
+        // Bounded retry schedule stops after three checks.
+        assert_eq!(next_retry_ms(0), Some(1500));
+        assert_eq!(next_retry_ms(1), Some(3500));
+        assert_eq!(next_retry_ms(2), Some(7000));
+        assert_eq!(next_retry_ms(3), None);
     }
 }

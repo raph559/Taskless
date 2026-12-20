@@ -853,6 +853,9 @@ struct App {
     tray_icons: Vec<crate::tray::Icon>,
     /// The tray host helper process, while it runs.
     tray_host: Option<HANDLE>,
+    /// Explorer's taskbar recently sat ahead of the tray host (e.g. in a
+    /// shell band while a flyout was open).
+    tray_displaced: bool,
     /// Icon changes read from the helper's pipe (None: the pipe closed).
     tray_updates: (
         std::sync::mpsc::Sender<Option<crate::tray::Update>>,
@@ -1174,6 +1177,7 @@ impl App {
             drag: None,
             tray_icons: Vec::new(),
             tray_host: None,
+            tray_displaced: false,
             tray_updates: channel(),
             explorer_tray: taskbar::explorer_tray(),
             last_tray_click: None,
@@ -3884,6 +3888,27 @@ impl App {
             if now != pid && !same_app(pid, now) && !self.is_own_window(hwnd) {
                 self.close_menu(false);
             }
+        }
+        if event == EVENT_OBJECT_UNCLOAKED
+            && object == OBJID_WINDOW.0
+            && child == CHILDID_SELF as i32
+            && self.tray_host.is_some()
+            && tray_host_displaced()
+        {
+            self.tray_displaced = true;
+        }
+        if event == EVENT_OBJECT_CLOAKED
+            && object == OBJID_WINDOW.0
+            && child == CHILDID_SELF as i32
+            && self.tray_host.is_some()
+            && (self.tray_displaced || tray_host_displaced())
+        {
+            // Shell flyouts (Start, Search, Quick Settings) raise Explorer's
+            // taskbar into a higher z-order band while uncloaked and drop it
+            // back to ZBID_DESKTOP on cloak, sometimes without a separate
+            // foreground change.
+            self.tray_displaced = tray_host_displaced();
+            unsafe { SetTimer(Some(self.host), TIMER_TRAY_RAISE, 150, None) };
         }
         if event == EVENT_SYSTEM_FOREGROUND {
             // Leaving Start or another shell panel, Explorer puts its
@@ -9949,6 +9974,15 @@ fn tray_host_window() -> Option<HWND> {
         .chain(Some(0))
         .collect();
     unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR(title.as_ptr())) }.ok()
+}
+
+/// Whether Explorer's `Shell_TrayWnd` currently sits ahead of Taskless's tray
+/// host (e.g. raised into a higher shell band while a flyout is open).
+fn tray_host_displaced() -> bool {
+    let Some(host) = tray_host_window() else {
+        return false;
+    };
+    unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default() != host
 }
 
 /// Explorer re-showed its taskbar, which can also put its window first
