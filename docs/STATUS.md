@@ -2,6 +2,36 @@
 
 Last updated: 2026-12-20.
 
+## Hardware detail panels and full-screen dock drag fix (2026-12-20)
+
+- Clicking any hardware stat pill in the top bar (CPU, GPU/VRAM, RAM,
+  Network) opens a native frosted-glass detail panel (`src/hardware.rs`)
+  anchored beneath the clicked pill with a compositor-gliding tab switcher,
+  60-sample interactive scrub charts scaled by `topbar.stats_interval_ms`,
+  logical-core micro-bars, multi-GPU switching, present-only NVML sensors,
+  unified French/English formatting (`src/format.rs`), keyboard navigation
+  (`Left`/`Right`, `Tab`, `Enter`/`Space`, `Escape`), and an Open Task
+  Manager action.
+- `crates/taskless-monitor` adds a 60-sample `History` ring buffer,
+  processor name, memory commit/cache breakdown, network interface and
+  since-boot totals, and on-demand top-5 CPU/RAM/GPU process sampling
+  (`Monitor::set_details`), which runs only while the detail panel is open
+  and stops on every close, outside click, overlay switch, full-screen
+  entry, rebuild, or shutdown.
+- Fixed a stuck recent-app drag over borderless full-screen windows
+  (`src/dock.rs`, `src/app.rs`): when closing Start returned foreground
+  focus to the full-screen window mid-drag, Win32 dropped capture above
+  the dock and left the icon lifted and faded with its removal label.
+  Active dock presses and drags now register bounded mouse/keyboard raw
+  input on the host window (`RIDEV_INPUTSINK`), defer destroying closing
+  Start windows until the drag ends, handle external release and Escape
+  cancellation, clamp diagonal drag hover to the shelf, and abort cleanly
+  when another overlay opens.
+- 374 workspace tests pass (348 `taskless` + 26 `taskless-monitor`);
+  debug and release Clippy (`--all-targets --locked -D warnings`) are
+  clean. Verified off-screen with `--shot hardware[:cpu|gpu|ram|net]` in
+  French and English and live with `taskless-monitor --example dump`.
+
 ## Borderless full-screen detection on startup and focus (2026-12-20)
 
 - Windows does not replay `ABN_FULLSCREENAPP` when Taskless starts or

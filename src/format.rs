@@ -448,6 +448,56 @@ impl Lang {
             }
             "hw_cpu" => "CPU",
             "hw_gpu" => "GPU",
+            "hw_ram" => "RAM",
+            "hw_processor" => {
+                if fr {
+                    "Processeur"
+                } else {
+                    "Processor"
+                }
+            }
+            "hw_graphics" => {
+                if fr {
+                    "Processeur graphique"
+                } else {
+                    "Graphics"
+                }
+            }
+            "hw_no_gpu" => {
+                if fr {
+                    "Aucun GPU détecté"
+                } else {
+                    "No GPU detected"
+                }
+            }
+            "hw_no_gpu_desc" => {
+                if fr {
+                    "Les compteurs graphiques ne sont pas disponibles."
+                } else {
+                    "Graphics counters are not available."
+                }
+            }
+            "hw_gpu_processes" => {
+                if fr {
+                    "Processus GPU"
+                } else {
+                    "GPU processes"
+                }
+            }
+            "hw_no_gpu_processes" => {
+                if fr {
+                    "Aucune activité GPU par processus"
+                } else {
+                    "No active GPU processes"
+                }
+            }
+            "hw_connected" => {
+                if fr {
+                    "Connecté"
+                } else {
+                    "Connected"
+                }
+            }
             "hw_memory" => {
                 if fr {
                     "Mémoire"
@@ -693,8 +743,34 @@ pub fn bytes(b: u64, lang: Lang) -> String {
     }
 }
 
+/// Pair of binary byte values sharing a unit (`18,6 / 36,8 Go`, `18.6 / 36.8 GB`).
+pub fn bytes_pair(used: u64, total: u64, lang: Lang) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
+    const MIB: f64 = (1u64 << 20) as f64;
+    if total >= (1u64 << 30) {
+        let u = used as f64 / GIB;
+        let t = total as f64 / GIB;
+        let u_dec = usize::from(u < 100.0);
+        let t_dec = usize::from(t < 100.0);
+        format!(
+            "{} / {} {}",
+            number(u, u_dec, lang),
+            number(t, t_dec, lang),
+            lang.unit("GB")
+        )
+    } else if total >= (1u64 << 20) {
+        format!(
+            "{} / {} {}",
+            number(used as f64 / MIB, 0, lang),
+            number(total as f64 / MIB, 0, lang),
+            lang.unit("MB")
+        )
+    } else {
+        format!("{} / {}", bytes(used, lang), bytes(total, lang))
+    }
+}
+
 /// Network link speed in bits per second (`1 Gbit/s`, `2,5 Gbit/s`, `100 Mbit/s`).
-#[allow(dead_code)]
 pub fn link_speed(bps: u64, lang: Lang) -> String {
     if bps >= 1_000_000_000 {
         let g = bps as f64 / 1_000_000_000.0;
@@ -714,7 +790,6 @@ pub fn link_speed(bps: u64, lang: Lang) -> String {
 }
 
 /// Frequency in GHz with two decimal places (`4,65 GHz` / `4.65 GHz`).
-#[allow(dead_code)]
 pub fn freq_ghz(mhz: f32, lang: Lang) -> String {
     let v = if mhz.is_finite() {
         mhz.max(0.0) as f64
@@ -725,7 +800,6 @@ pub fn freq_ghz(mhz: f32, lang: Lang) -> String {
 }
 
 /// Frequency rounded to whole MHz (`2520 MHz`).
-#[allow(dead_code)]
 pub fn freq_mhz(mhz: f32) -> String {
     let v = if mhz.is_finite() {
         mhz.max(0.0).round() as u32
@@ -736,14 +810,12 @@ pub fn freq_mhz(mhz: f32) -> String {
 }
 
 /// Temperature rounded to whole degrees Celsius (`52 °C`).
-#[allow(dead_code)]
 pub fn temp_c(c: f32) -> String {
     let v = if c.is_finite() { c.round() as i32 } else { 0 };
     format!("{v} °C")
 }
 
 /// Power draw in watts (`41 W`, `41,2 W` / `41.2 W`).
-#[allow(dead_code)]
 pub fn power_w(w: f32, lang: Lang) -> String {
     let v = if w.is_finite() {
         w.max(0.0) as f64
@@ -756,6 +828,18 @@ pub fn power_w(w: f32, lang: Lang) -> String {
     } else {
         format!("{} W", number(tenths as f64 / 10.0, 1, lang))
     }
+}
+
+/// Whole percentage for detail panels (`38 %` in French, `38%` in English).
+pub fn percent_int(v: f32, lang: Lang) -> String {
+    let clamped = if v.is_finite() {
+        v.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let n = clamped.round() as u32;
+    let suffix = if lang == Lang::Fr { " %" } else { "%" };
+    format!("{n}{suffix}")
 }
 
 /// Exact percentage for detail panels (`12,4 %` / `12.4%`, or `12 %` / `12%`
@@ -945,6 +1029,13 @@ mod tests {
         assert_eq!(percent_exact(100.0, Lang::Fr), "100 %");
         assert_eq!(percent_exact(100.0, Lang::En), "100%");
         assert_eq!(percent_exact(f32::NAN, Lang::En), "0%");
+        assert_eq!(percent_int(38.4, Lang::Fr), "38 %");
+        assert_eq!(percent_int(38.4, Lang::En), "38%");
+        assert_eq!(percent_int(f32::NAN, Lang::Fr), "0 %");
+        let u18_6 = (18.6 * (1u64 << 30) as f64).round() as u64;
+        let t36_8 = (36.8 * (1u64 << 30) as f64).round() as u64;
+        assert_eq!(bytes_pair(u18_6, t36_8, Lang::Fr), "18,6 / 36,8 Go");
+        assert_eq!(bytes_pair(u18_6, t36_8, Lang::En), "18.6 / 36.8 GB");
     }
 
     #[test]

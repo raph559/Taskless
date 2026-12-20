@@ -2128,7 +2128,7 @@ impl App {
                     && matches!(b.zone_at(c.x, c.y), Some(Zone::Stat(_)))
             });
             if !on_ours {
-                self.close_hardware();
+                self.close_hardware(false);
             }
         }
         // Start does not take focus from its submenus. Dismiss them on an
@@ -3398,8 +3398,13 @@ impl App {
         self.apply_animation_settings();
         self.locale = effective_locale(&self.config.general.locale);
         self.lang = Lang::from_locale(&self.locale);
-        if interval_changed && let Some(m) = &self.monitor {
-            m.set_interval(Duration::from_millis(self.config.topbar.stats_interval_ms));
+        if interval_changed {
+            if let Some(m) = &self.monitor {
+                m.set_interval(Duration::from_millis(self.config.topbar.stats_interval_ms));
+            }
+            if let Some(hw) = self.hardware.as_mut() {
+                hw.set_interval_ms(self.config.topbar.stats_interval_ms);
+            }
         }
         self.apply_taskbar_setting();
         if login_changed {
@@ -3513,7 +3518,7 @@ impl App {
 
     fn rebuild(&mut self, reason: Rebuild) {
         self.close_search(true);
-        self.close_hardware();
+        self.close_hardware(false);
         if reason == Rebuild::Displays {
             self.close_switcher(true);
             self.stills.clear();
@@ -4164,7 +4169,7 @@ impl App {
                                 && let Err(e) = hw.update(&self.gfx, &data)
                             {
                                 crate::log!("hardware panel: {e}");
-                                self.close_hardware();
+                                self.close_hardware(false);
                             }
                         }
                         // An 8-row read, well under a millisecond, and only
@@ -5234,6 +5239,7 @@ impl App {
         window: HWND,
         why: &str,
     ) {
+        self.close_hardware(false);
         let key = monitor.0 as isize;
         let was_away = self.fullscreen.contains_key(&key);
         self.fullscreen.insert(key, window);
@@ -7513,7 +7519,7 @@ impl App {
         else {
             return;
         };
-        self.close_hardware();
+        self.close_hardware(false);
         // The icons in the model's order (the icons style groups an app's
         // windows).
         let icons = model
@@ -8260,7 +8266,7 @@ impl App {
             _ => None,
         };
         self.close_menu(false);
-        self.close_hardware();
+        self.close_hardware(false);
         self.close_peek();
         // The hidden tray icons come as a small grid of images, as on
         // Windows; everything else is a list.
@@ -8398,7 +8404,7 @@ impl App {
             return;
         }
         self.close_menu(false);
-        self.close_hardware();
+        self.close_hardware(false);
         self.close_peek();
         self.start_files_query.clear();
         match crate::start::StartPanel::open(
@@ -8897,7 +8903,7 @@ impl App {
         };
         self.close_menu(false);
         self.close_start(false);
-        self.close_hardware();
+        self.close_hardware(false);
         // The panel shows the volume: the indicator goes.
         if let Some(o) = self.osd.as_mut() {
             let _ = o.hide(&self.gfx);
@@ -9419,13 +9425,21 @@ impl App {
     }
 
     fn toggle_hardware(&mut self, kind: crate::hardware::Kind, anchor: POINT) {
+        self.abort_dock_drag();
         if let Some(hw) = &self.hardware
             && hw.kind() == kind
         {
-            self.close_hardware();
+            self.close_hardware(true);
             return;
         }
         let was_open = self.hardware.is_some();
+        let inherited_previous = self
+            .hardware
+            .as_ref()
+            .map(|h| h.previous)
+            .or_else(|| self.search.as_ref().map(|p| p.previous))
+            .or_else(|| self.start.as_ref().map(|p| p.previous))
+            .or_else(|| self.menu.as_ref().map(|(m, _)| m.previous));
         self.retire_hardware();
         self.close_control();
         self.close_menu(false);
@@ -9442,7 +9456,13 @@ impl App {
             kind,
             &data,
         ) {
-            Ok(hw) => {
+            Ok(mut hw) => {
+                if let Some(prev) = inherited_previous
+                    && !prev.is_invalid()
+                    && !self.is_own_window(prev)
+                {
+                    hw.previous = prev;
+                }
                 self.hardware = Some(hw);
                 if !was_open
                     && let Some(m) = &self.monitor
@@ -9481,14 +9501,19 @@ impl App {
         }
     }
 
-    pub(super) fn close_hardware(&mut self) {
-        if self.hardware.is_none() {
+    pub(super) fn close_hardware(&mut self, restore_focus: bool) {
+        let Some(previous) = self.hardware.as_ref().map(|h| h.previous) else {
             return;
-        }
+        };
         if let Some(m) = &self.monitor {
             m.set_details(false);
         }
         self.retire_hardware();
+        if restore_focus && !previous.is_invalid() && !self.is_own_window(previous) {
+            unsafe {
+                let _ = SetForegroundWindow(previous);
+            }
+        }
     }
 
     fn hardware_action(&mut self, action: crate::hardware::Action) {
@@ -9499,14 +9524,14 @@ impl App {
                 crate::log!("hardware panel: switched to {kind:?}");
             }
             Action::OpenTaskManager => {
-                self.close_hardware();
+                self.close_hardware(false);
                 let ok = apps::try_launch("taskmgr.exe");
                 crate::log!(
                     "hardware panel: Task Manager -> {}",
                     if ok { "ok" } else { "refused" }
                 );
             }
-            Action::Close => self.close_hardware(),
+            Action::Close => self.close_hardware(true),
         }
     }
 
@@ -9515,7 +9540,7 @@ impl App {
         let (x, y) = (x_lparam(lp), y_lparam(lp));
         let done = Some(Outcome::Done(LRESULT(0)));
         let action = match msg {
-            WM_MOUSEACTIVATE => return Some(Outcome::Done(LRESULT(MA_NOACTIVATE as isize))),
+            WM_MOUSEACTIVATE => return Some(Outcome::Done(LRESULT(MA_ACTIVATE as isize))),
             WM_MOUSEMOVE => {
                 let data = self.hardware_data();
                 if let Some(hw) = self.hardware.as_mut()
@@ -9558,6 +9583,10 @@ impl App {
                             None
                         }
                     })
+            }
+            WM_ACTIVATE if wp.0 & 0xFFFF == WA_INACTIVE as usize => {
+                self.close_hardware(false);
+                None
             }
             _ => return None,
         };

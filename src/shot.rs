@@ -171,7 +171,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 "net" | "network" => crate::hardware::Kind::Network,
                 _ => return Err(Error::new(E_INVALIDARG, "cpu, gpu, ram, or net")),
             };
-            let data = crate::hardware::demo_data();
+            let data = crate::hardware::demo_data(lang);
             let panel = crate::hardware::HardwarePanel::open(
                 &gfx,
                 CLASS,

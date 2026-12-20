@@ -9,7 +9,7 @@
 //! Active tab gliding and button hover highlights are driven on the compositor.
 
 use crate::config::{Color, Config};
-use crate::format::Lang;
+use crate::format::{self, Lang};
 use crate::gfx::{self, Edge, Gfx, Glass, TextBlock, v2, v3};
 use crate::motion::Motion;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -26,11 +26,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_ESCAPE, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+    EnableWindow, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_ESCAPE,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    DestroyWindow, GetForegroundWindow, GetWindowRect, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 use windows::core::*;
 use windows_numerics::Vector3;
@@ -142,16 +143,10 @@ impl Kind {
 
     fn tab_label(self, lang: Lang) -> &'static str {
         match self {
-            Kind::Cpu => "CPU",
-            Kind::Gpu => "GPU",
-            Kind::Memory => "RAM",
-            Kind::Network => {
-                if lang == Lang::Fr {
-                    "Réseau"
-                } else {
-                    "Network"
-                }
-            }
+            Kind::Cpu => lang.t("hw_cpu"),
+            Kind::Gpu => lang.t("hw_gpu"),
+            Kind::Memory => lang.t("hw_ram"),
+            Kind::Network => lang.t("hw_network"),
         }
     }
 }
@@ -686,215 +681,64 @@ fn place_window(anchor: POINT, work: RECT, height_dip: f32, s: f32) -> (RECT, i3
 }
 
 // ---------------------------------------------------------------------------
-// Private localized formatting & copy (FR / EN, zero em dashes, zero emoji)
+// Localized panel helpers (delegating formatting & copy to `crate::format`)
 // ---------------------------------------------------------------------------
 
-fn fmt_num(v: f64, decimals: usize, lang: Lang) -> String {
-    let v = sanitize_f64(v);
-    let s = format!("{v:.decimals$}");
-    if lang == Lang::Fr {
-        s.replace('.', ",")
-    } else {
-        s
-    }
-}
-
-fn fmt_num_trim(v: f64, decimals: usize, lang: Lang) -> String {
-    let v = sanitize_f64(v);
-    let rounded = if decimals == 0 {
-        v.round()
-    } else {
-        let factor = 10.0_f64.powi(decimals as i32);
-        (v * factor).round() / factor
-    };
-    if decimals > 0 && (rounded - rounded.round()).abs() < 1e-6 {
-        format!("{:.0}", rounded.round())
-    } else {
-        fmt_num(rounded, decimals, lang)
-    }
-}
-
-fn byte_unit(base: &str, lang: Lang) -> String {
-    if lang == Lang::Fr {
-        base.replace('B', "o")
-    } else {
-        base.to_string()
-    }
-}
-
-fn fmt_percent(v: f32) -> String {
-    format!("{}%", sanitize_f32(v).clamp(0.0, 100.0).round() as u32)
-}
-
-fn fmt_percent_scrub(v: f32, lang: Lang) -> String {
-    let c = sanitize_f32(v).clamp(0.0, 100.0);
-    if c > 0.0 && c < 10.0 {
-        format!("{}%", fmt_num(c as f64, 1, lang))
-    } else {
-        format!("{}%", c.round() as u32)
-    }
-}
-
-fn fmt_freq(mhz: f32, lang: Lang) -> String {
+fn fmt_cpu_freq(mhz: f32, lang: Lang) -> String {
     let mhz = sanitize_f32(mhz).max(0.0);
     if mhz >= 1000.0 {
-        format!("{} GHz", fmt_num(mhz as f64 / 1000.0, 2, lang))
+        format::freq_ghz(mhz, lang)
     } else {
-        format!("{} MHz", mhz.round() as u32)
+        format::freq_mhz(mhz)
     }
 }
 
-fn fmt_clock(mhz: f32) -> String {
-    format!("{} MHz", sanitize_f32(mhz).max(0.0).round() as u32)
-}
-
-fn fmt_temp(c: f32) -> String {
-    format!("{}°C", sanitize_f32(c).round() as i32)
-}
-
-fn fmt_power(w: f32, lang: Lang) -> String {
-    let w = sanitize_f32(w).max(0.0);
-    if w > 0.0 && w < 10.0 {
-        format!("{} W", fmt_num(w as f64, 1, lang))
-    } else {
-        format!("{} W", w.round() as u32)
+fn fmt_age(samples_ago: usize, interval_ms: u64, lang: Lang) -> String {
+    if samples_ago == 0 {
+        return lang.t("hw_now").to_string();
     }
-}
-
-fn fmt_bytes(bytes: u64, lang: Lang) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        format!("{} {}", fmt_num(b / TIB, 2, lang), byte_unit("TB", lang))
-    } else if b >= GIB {
-        let g = b / GIB;
-        let dec = if g >= 100.0 { 0 } else { 1 };
-        format!("{} {}", fmt_num_trim(g, dec, lang), byte_unit("GB", lang))
-    } else if b >= MIB {
-        let m = b / MIB;
-        let dec = if (1.0..100.0).contains(&m) { 1 } else { 0 };
-        format!("{} {}", fmt_num_trim(m, dec, lang), byte_unit("MB", lang))
-    } else if b >= KIB {
-        format!("{} {}", fmt_num(b / KIB, 0, lang), byte_unit("KB", lang))
-    } else {
-        format!("{} {}", bytes, byte_unit("B", lang))
-    }
-}
-
-fn fmt_bytes_pair(used: u64, total: u64, lang: Lang) -> String {
-    const GIB: f64 = (1u64 << 30) as f64;
-    const MIB: f64 = (1u64 << 20) as f64;
-    if total >= (1u64 << 30) {
-        let u = used as f64 / GIB;
-        let t = total as f64 / GIB;
-        let t_dec = if t >= 100.0 { 0 } else { 1 };
-        format!(
-            "{} / {} {}",
-            fmt_num(u, 1, lang),
-            fmt_num_trim(t, t_dec, lang),
-            byte_unit("GB", lang)
-        )
-    } else if total >= (1u64 << 20) {
-        format!(
-            "{} / {} {}",
-            fmt_num(used as f64 / MIB, 0, lang),
-            fmt_num(total as f64 / MIB, 0, lang),
-            byte_unit("MB", lang)
-        )
-    } else {
-        format!("{} / {}", fmt_bytes(used, lang), fmt_bytes(total, lang))
-    }
-}
-
-fn fmt_rate(bytes_per_sec: f64, lang: Lang, trim_zero: bool) -> String {
-    let bps = sanitize_f64(bytes_per_sec).max(0.0);
-    let num = |v: f64, dec: usize| {
-        if trim_zero {
-            fmt_num_trim(v, dec, lang)
+    let ms = samples_ago as u64 * interval_ms.max(100);
+    if ms.is_multiple_of(1000) {
+        let secs = ms / 1000;
+        if secs >= 120 && secs.is_multiple_of(60) {
+            format!("-{} min", secs / 60)
         } else {
-            fmt_num(v, dec, lang)
+            format!("-{secs} s")
         }
-    };
-    if bps >= 1_000_000_000.0 {
-        format!("{} {}", num(bps / 1e9, 1), byte_unit("GB/s", lang))
-    } else if bps >= 1_000_000.0 {
-        let mb = bps / 1e6;
-        let dec = if mb >= 100.0 { 0 } else { 1 };
-        format!("{} {}", num(mb, dec), byte_unit("MB/s", lang))
-    } else if bps >= 10_000.0 {
-        format!("{} {}", fmt_num(bps / 1e3, 0, lang), byte_unit("KB/s", lang))
-    } else if bps >= 100.0 {
-        format!("{} {}", num(bps / 1e3, 1), byte_unit("KB/s", lang))
     } else {
-        format!("0 {}", byte_unit("KB/s", lang))
-    }
-}
-
-fn fmt_link_speed(bps: u64, lang: Lang) -> String {
-    let fr = lang == Lang::Fr;
-    let b = bps as f64;
-    if b >= 1_000_000_000.0 {
-        let g = b / 1e9;
-        format!(
-            "{} {}",
-            fmt_num_trim(g, 1, lang),
-            if fr { "Gbit/s" } else { "Gbps" }
-        )
-    } else if b >= 1_000_000.0 {
-        let m = b / 1e6;
-        format!(
-            "{} {}",
-            fmt_num_trim(m, 0, lang),
-            if fr { "Mbit/s" } else { "Mbps" }
-        )
-    } else if b >= 1_000.0 {
-        format!(
-            "{} {}",
-            fmt_num(b / 1e3, 0, lang),
-            if fr { "Kbit/s" } else { "Kbps" }
-        )
-    } else {
-        format!("{} {}", bps, if fr { "bit/s" } else { "bps" })
-    }
-}
-
-fn fmt_age(age_secs: usize, lang: Lang) -> String {
-    if age_secs == 0 {
-        tr(lang, "Maintenant", "Now").to_string()
-    } else {
-        format!("-{age_secs} s")
+        let secs = ms as f64 / 1000.0;
+        let dec = if lang == Lang::Fr { ',' } else { '.' };
+        format!("-{} s", format!("{secs:.1}").replace('.', &dec.to_string()))
     }
 }
 
 fn short_gpu_label(card: &GpuCard, index: usize) -> String {
-    let trimmed = card.name.trim();
+    let cleaned = card
+        .name
+        .replace("(TM)", "")
+        .replace("(tm)", "")
+        .replace("(R)", "")
+        .replace("(r)", "");
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return format!("GPU {}", index + 1);
     }
     let prefixes = [
         "NVIDIA GeForce ",
         "NVIDIA ",
-        "AMD Radeon(TM) ",
         "AMD Radeon ",
         "AMD ",
-        "Intel(R) ",
         "Intel ",
     ];
     for p in prefixes {
-        if let Some(rest) = trimmed.strip_prefix(p)
-            && !rest.trim().is_empty()
-        {
-            return rest.trim().to_string();
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            let rest = rest.trim();
+            if !rest.is_empty() && !rest.eq_ignore_ascii_case("graphics") {
+                return rest.to_string();
+            }
         }
     }
     trimmed.to_string()
-}
-
-fn tr<'a>(lang: Lang, fr: &'a str, en: &'a str) -> &'a str {
-    if lang == Lang::Fr { fr } else { en }
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,26 +1028,38 @@ fn draw_chart_grid(ctx: &ID2D1DeviceContext, plot: Rect) -> Result<()> {
     draw_line(ctx, plot.0, base_y, plot.0 + plot.2, base_y, 1.0, BASELINE)
 }
 
-fn draw_scrub_pill(
-    ctx: &ID2D1DeviceContext,
-    plot: Rect,
-    anchor_x: f32,
-    parts: &[(&TextBlock, Color)],
-) -> Result<()> {
-    let pad_x = 7.0;
-    let pill_h = 18.0;
-    let content_w: f32 = parts.iter().map(|(b, _)| b.width).sum();
-    let pill_w = (content_w + 2.0 * pad_x).min(plot.2 - 2.0);
-    let max_x = (plot.0 + plot.2 - pill_w - 1.0).max(plot.0 + 1.0);
-    // Offset to the right of the vertical scrub line when room permits; flip left near the end.
+const SCRUB_PAD_X: f32 = 7.0;
+const SCRUB_PILL_H: f32 = 18.0;
+
+fn scrub_pill_rect(plot: Rect, anchor_x: f32, content_w: f32) -> Rect {
+    let pill_w = (content_w + 2.0 * SCRUB_PAD_X).min(plot.2 - 2.0);
+    let min_x = plot.0 + 1.0;
+    let max_x = (plot.0 + plot.2 - pill_w - 1.0).max(min_x);
     let x = if anchor_x + 8.0 + pill_w <= plot.0 + plot.2 - 1.0 {
         anchor_x + 8.0
+    } else if anchor_x - 8.0 - pill_w >= min_x {
+        anchor_x - 8.0 - pill_w
     } else {
-        (anchor_x - 8.0 - pill_w).clamp(plot.0 + 1.0, max_x)
+        (anchor_x - pill_w / 2.0).clamp(min_x, max_x)
     };
-    let y = plot.1 + 2.0;
-    let pill = gfx::rect(x, y, pill_w, pill_h);
-    gfx::fill_rounded(ctx, pill, 6.0, CALLOUT_BG)?;
+    (x, plot.1 + 2.0, pill_w, SCRUB_PILL_H)
+}
+
+fn scrub_line_top(plot: Rect, anchor_x: f32, pill: Rect) -> f32 {
+    if anchor_x >= pill.0 - 1.0 && anchor_x <= pill.0 + pill.2 + 1.0 {
+        (pill.1 + pill.3 + 2.0).min(plot.1 + plot.3)
+    } else {
+        plot.1
+    }
+}
+
+fn draw_scrub_pill(
+    ctx: &ID2D1DeviceContext,
+    pill: Rect,
+    parts: &[(&TextBlock, Color)],
+) -> Result<()> {
+    let (x, y, pill_w, pill_h) = pill;
+    gfx::fill_rounded(ctx, d2d_rect(pill), 6.0, CALLOUT_BG)?;
     gfx::stroke_rounded(
         ctx,
         gfx::rect(x + 0.5, y + 0.5, pill_w - 1.0, pill_h - 1.0),
@@ -1211,7 +1067,7 @@ fn draw_scrub_pill(
         1.0,
         CALLOUT_BORDER,
     )?;
-    let mut cursor = x + pad_x;
+    let mut cursor = x + SCRUB_PAD_X;
     for &(block, color) in parts {
         gfx::draw_text(ctx, block, cursor, y, color)?;
         cursor += block.width;
@@ -1238,7 +1094,10 @@ fn span(ms: i64) -> windows::Foundation::TimeSpan {
 
 pub struct HardwarePanel {
     pub hwnd: HWND,
+    /// The window that had foreground focus before the panel opened.
+    pub previous: HWND,
     lang: Lang,
+    interval_ms: u64,
     text: Color,
     s: f32,
     anchor_y: i32,
@@ -1276,6 +1135,7 @@ impl HardwarePanel {
         kind: Kind,
         data: &Data,
     ) -> Result<Self> {
+        let previous = unsafe { GetForegroundWindow() };
         let monitor = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) };
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
@@ -1297,17 +1157,15 @@ impl HardwarePanel {
         let (window, _panel_x, _panel_y) = place_window(anchor, work, layout.height, s);
         let raw_window_left = window.left;
         #[cfg(debug_assertions)]
-        let window = if crate::win::OUT_OF_SIGHT.load(std::sync::atomic::Ordering::Relaxed) {
-            RECT {
-                left: window.left + 12_000,
-                right: window.right + 12_000,
-                ..window
-            }
-        } else {
-            window
-        };
+        let out_of_sight = crate::win::OUT_OF_SIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(debug_assertions))]
+        let out_of_sight = false;
 
-        let hwnd = crate::win::create_surface_window(class, "Taskless Hardware", window)?;
+        let hwnd = crate::win::create_menu_window(class, window)?;
+        let mut actual = window;
+        unsafe {
+            let _ = GetWindowRect(hwnd, &mut actual);
+        }
         let (target, root) = gfx.target(hwnd)?;
         let c = &gfx.compositor;
         let px = |v: f32| (v * s).round();
@@ -1397,12 +1255,14 @@ impl HardwarePanel {
 
         let this = Self {
             hwnd,
+            previous,
             lang,
+            interval_ms: config.topbar.stats_interval_ms.max(100),
             text,
             s,
             anchor_y: anchor.y,
             work,
-            window_at: (window.left, window.top),
+            window_at: (actual.left, actual.top),
             kind,
             gpu_index: 0,
             layout,
@@ -1466,9 +1326,23 @@ impl HardwarePanel {
         root.StartAnimation(h!("Offset"), &slide)?;
 
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if out_of_sight {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+                if GetForegroundWindow() != hwnd {
+                    crate::shell::winkey::nudge();
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                let _ = SetFocus(Some(hwnd));
+            }
         }
         Ok(this)
+    }
+
+    pub fn set_interval_ms(&mut self, ms: u64) {
+        self.interval_ms = ms.max(100);
     }
 
     pub fn kind(&self) -> Kind {
@@ -1839,11 +1713,7 @@ impl HardwarePanel {
         let footer_icon = f.text(gfx, ICON_TASKMGR, &f.icon_small, FOOTER_H, false)?;
         let footer_text = f.text(
             gfx,
-            tr(
-                lang,
-                "Ouvrir le Gestionnaire des tâches",
-                "Open Task Manager",
-            ),
+            lang.t("hw_open_taskmgr"),
             &f.section,
             FOOTER_H,
             false,
@@ -1970,13 +1840,7 @@ impl HardwarePanel {
         } else if pts.len() == 1 {
             draw_dot(ctx, pts[0].0, pts[0].1, 2.5, accent)?;
         } else {
-            let msg = f.text(
-                gfx,
-                tr(lang, "Collecte en cours…", "Collecting history…"),
-                &f.caption,
-                16.0,
-                false,
-            )?;
+            let msg = f.text(gfx, lang.t("hw_waiting"), &f.caption, 16.0, false)?;
             gfx::draw_text(
                 ctx,
                 &msg,
@@ -1988,7 +1852,8 @@ impl HardwarePanel {
 
         // Ceiling label hidden during active hover scrub so the callout never collides with it.
         if self.scrub_index.is_none() {
-            let ceil = f.text(gfx, "100%", &f.caption, 13.0, true)?;
+            let ceil_s = format::percent_int(100.0, lang);
+            let ceil = f.text(gfx, &ceil_s, &f.caption, 13.0, true)?;
             gfx::draw_text(ctx, &ceil, plot.0 + plot.2 - ceil.width, plot.1, muted)?;
         }
 
@@ -1997,33 +1862,35 @@ impl HardwarePanel {
             && let Some(&raw) = history.get(idx)
             && let Some(&(px, py)) = pts.get(idx)
         {
-            draw_line(
-                ctx,
-                px,
-                plot.1,
-                px,
-                plot.1 + plot.3,
-                1.0,
-                Color::rgba(255, 255, 255, 145),
-            )?;
+            let age = history.len().saturating_sub(1).saturating_sub(idx);
+            let label = format!(
+                "{} · {}",
+                format::percent_exact(raw, lang),
+                fmt_age(age, self.interval_ms, lang)
+            );
+            let callout = f.text(gfx, &label, &f.caption, 18.0, true)?;
+            let pill = scrub_pill_rect(plot, px, callout.width);
+            let line_top = scrub_line_top(plot, px, pill);
+            if line_top < plot.1 + plot.3 {
+                draw_line(
+                    ctx,
+                    px,
+                    line_top,
+                    px,
+                    plot.1 + plot.3,
+                    1.0,
+                    Color::rgba(255, 255, 255, 145),
+                )?;
+            }
             draw_dot(ctx, px, py, 4.0, Color::rgba(255, 255, 255, 245))?;
             draw_dot(ctx, px, py, 2.5, accent)?;
-
-            let age = history.len().saturating_sub(1).saturating_sub(idx);
-            let label = format!("{} · {}", fmt_percent_scrub(raw, lang), fmt_age(age, lang));
-            let callout = f.text(gfx, &label, &f.caption, 18.0, true)?;
-            draw_scrub_pill(ctx, plot, px, &[(&callout, text)])?;
+            draw_scrub_pill(ctx, pill, &[(&callout, text)])?;
         }
 
         // X-axis labels.
-        let left_ax = f.text(gfx, "-60 s", &f.caption, CHART_AXIS_H, true)?;
-        let right_ax = f.text(
-            gfx,
-            tr(lang, "Maintenant", "Now"),
-            &f.caption,
-            CHART_AXIS_H,
-            false,
-        )?;
+        let left_s = fmt_age(HISTORY_WINDOW, self.interval_ms, lang);
+        let left_ax = f.text(gfx, &left_s, &f.caption, CHART_AXIS_H, true)?;
+        let right_ax = f.text(gfx, lang.t("hw_now"), &f.caption, CHART_AXIS_H, false)?;
         gfx::draw_text(ctx, &left_ax, plot.0, self.layout.chart_axis_y, muted)?;
         gfx::draw_text(
             ctx,
@@ -2063,12 +1930,11 @@ impl HardwarePanel {
         }
 
         for (row, &r) in rows.iter().take(MAX_PROCESSES).zip(&self.layout.process_rows) {
+            gfx::fill_rounded(ctx, d2d_rect(r), 6.0, Color::rgba(255, 255, 255, 8))?;
             let share = sanitize_f32(row.share).clamp(0.0, 1.0);
             if share > 0.005 {
                 let bw = (r.2 * share).max(6.0).min(r.2);
                 gfx::fill_rounded(ctx, gfx::rect(r.0, r.1, bw, r.3), 6.0, bar_color)?;
-            } else {
-                gfx::fill_rounded(ctx, d2d_rect(r), 6.0, Color::rgba(255, 255, 255, 7))?;
             }
 
             let val_block = f.text(gfx, &row.value_label, &f.row_value, r.3, true)?;
@@ -2137,16 +2003,16 @@ impl HardwarePanel {
         let cpu = &data.cpu;
 
         let name = if cpu.name.trim().is_empty() {
-            tr(lang, "Processeur", "Processor")
+            lang.t("hw_processor")
         } else {
             cpu.name.trim()
         };
-        let pct = fmt_percent(cpu.usage);
+        let pct = format::percent_int(cpu.usage, lang);
         self.draw_header_metric(gfx, ctx, ICON_CPU, CPU_BLUE, name, Some(&pct))?;
 
         // 2-col hero: Usage | Frequency (only when present).
         if let Some(hero) = self.layout.hero {
-            let lbl_u = f.text(gfx, tr(lang, "Utilisation", "Usage"), &f.label, 14.0, false)?;
+            let lbl_u = f.text(gfx, lang.t("hw_usage"), &f.label, 14.0, false)?;
             let val_u = f.text(gfx, &pct, &f.hero, 28.0, true)?;
             gfx::draw_text(ctx, &lbl_u, hero.0, hero.1, muted)?;
             gfx::draw_text(ctx, &val_u, hero.0, hero.1 + 15.0, text)?;
@@ -2163,9 +2029,8 @@ impl HardwarePanel {
                     DIVIDER,
                 )?;
                 let rx = mid + 14.0;
-                let lbl_f =
-                    f.text(gfx, tr(lang, "Fréquence", "Frequency"), &f.label, 14.0, false)?;
-                let val_f = f.text(gfx, &fmt_freq(freq, lang), &f.hero, 28.0, true)?;
+                let lbl_f = f.text(gfx, lang.t("hw_frequency"), &f.label, 14.0, false)?;
+                let val_f = f.text(gfx, &fmt_cpu_freq(freq, lang), &f.hero, 28.0, true)?;
                 gfx::draw_text(ctx, &lbl_f, rx, hero.1, muted)?;
                 gfx::draw_text(ctx, &val_f, rx, hero.1 + 15.0, text)?;
             }
@@ -2176,13 +2041,7 @@ impl HardwarePanel {
         // Logical cores micro-bar chart (handles 1 to 64+ threads cleanly).
         if let (Some(card), Some(bars)) = (self.layout.cores_card, self.layout.cores_bars) {
             draw_module_card(ctx, card)?;
-            let heading = f.text(
-                gfx,
-                tr(lang, "Cœurs logiques", "Logical cores"),
-                &f.section,
-                CORES_HDR_H,
-                false,
-            )?;
+            let heading = f.text(gfx, lang.t("hw_cores"), &f.section, CORES_HDR_H, false)?;
             let count = f.text(
                 gfx,
                 &cpu.per_core.len().to_string(),
@@ -2234,8 +2093,8 @@ impl HardwarePanel {
         self.draw_process_list(
             gfx,
             ctx,
-            tr(lang, "Processus principaux", "Top processes"),
-            tr(lang, "Aucun processus actif", "No active processes"),
+            lang.t("hw_top_processes"),
+            lang.t("hw_no_processes"),
             &cpu.top_processes,
             CPU_BLUE.with_alpha(0.20),
             text,
@@ -2262,25 +2121,15 @@ impl HardwarePanel {
                 ctx,
                 ICON_GPU,
                 muted,
-                tr(lang, "Processeur graphique", "Graphics"),
+                lang.t("hw_graphics"),
                 None,
             )?;
             if let Some(card) = self.layout.unavailable_card {
                 draw_module_card(ctx, card)?;
-                let title = f.text(
-                    gfx,
-                    tr(lang, "Aucun GPU détecté", "No GPU detected"),
-                    &f.section,
-                    18.0,
-                    false,
-                )?;
+                let title = f.text(gfx, lang.t("hw_no_gpu"), &f.section, 18.0, false)?;
                 let sub = f.wrapped_centered(
                     gfx,
-                    tr(
-                        lang,
-                        "Les compteurs graphiques ne sont pas disponibles.",
-                        "Graphics counters are not available.",
-                    ),
+                    lang.t("hw_no_gpu_desc"),
                     &f.row,
                     card.2 - 28.0,
                     40.0,
@@ -2300,11 +2149,11 @@ impl HardwarePanel {
         let active_idx = self.gpu_index.min(data.gpu.cards.len() - 1);
         let card = &data.gpu.cards[active_idx];
         let name = if card.name.trim().is_empty() {
-            "GPU"
+            lang.t("hw_gpu")
         } else {
             card.name.trim()
         };
-        let pct = fmt_percent(card.usage);
+        let pct = format::percent_int(card.usage, lang);
         self.draw_header_metric(gfx, ctx, ICON_GPU, GPU_GREEN, name, Some(&pct))?;
 
         // Compact multi-GPU card switcher pills.
@@ -2349,7 +2198,7 @@ impl HardwarePanel {
 
         // 2-col hero: Load | VRAM.
         if let Some(hero) = self.layout.hero {
-            let lbl_l = f.text(gfx, tr(lang, "Charge", "Load"), &f.label, 14.0, false)?;
+            let lbl_l = f.text(gfx, lang.t("hw_usage"), &f.label, 14.0, false)?;
             let val_l = f.text(gfx, &pct, &f.hero, 28.0, true)?;
             gfx::draw_text(ctx, &lbl_l, hero.0, hero.1, muted)?;
             gfx::draw_text(ctx, &val_l, hero.0, hero.1 + 15.0, text)?;
@@ -2366,15 +2215,15 @@ impl HardwarePanel {
                     DIVIDER,
                 )?;
                 let rx = mid + 14.0;
-                let lbl_v = f.text(gfx, "VRAM", &f.label, 14.0, false)?;
+                let lbl_v = f.text(gfx, lang.t("hw_vram"), &f.label, 14.0, false)?;
                 gfx::draw_text(ctx, &lbl_v, rx, hero.1, muted)?;
 
-                let used_s = fmt_bytes(card.vram_used_bytes, lang);
+                let used_s = format::bytes(card.vram_used_bytes, lang);
                 let used_block = f.text(gfx, &used_s, &f.hero, 28.0, true)?;
                 gfx::draw_text(ctx, &used_block, rx, hero.1 + 15.0, text)?;
 
                 if card.vram_total_bytes > 0 {
-                    let tot_s = format!(" / {}", fmt_bytes(card.vram_total_bytes, lang));
+                    let tot_s = format!(" / {}", format::bytes(card.vram_total_bytes, lang));
                     let avail_w = (hero.0 + hero.2 - (rx + used_block.width)).max(16.0);
                     let tot_block = f.trimmed(gfx, &tot_s, &f.hero_sub, avail_w, 20.0, true)?;
                     gfx::draw_text(ctx, &tot_block, rx + used_block.width, hero.1 + 22.0, muted)?;
@@ -2401,28 +2250,24 @@ impl HardwarePanel {
         // Only present sensors are rendered; absent sensors leave zero clutter.
         let mut sensors: Vec<(&str, String)> = Vec::with_capacity(4);
         if let Some(t) = card.temperature_c {
-            sensors.push((tr(lang, "Température", "Temperature"), fmt_temp(t)));
+            sensors.push((lang.t("hw_temperature"), format::temp_c(t)));
         }
         if let Some(p) = card.power_w {
-            sensors.push((tr(lang, "Consommation", "Power"), fmt_power(p, lang)));
+            sensors.push((lang.t("hw_power"), format::power_w(p, lang)));
         }
         if let Some(fan) = card.fan_percent {
-            sensors.push((tr(lang, "Ventilateur", "Fan"), fmt_percent(fan)));
+            sensors.push((lang.t("hw_fan"), format::percent_int(fan, lang)));
         }
         if let Some(clk) = card.clock_mhz {
-            sensors.push((tr(lang, "Horloge", "Clock"), fmt_clock(clk)));
+            sensors.push((lang.t("hw_clock"), format::freq_mhz(clk)));
         }
         self.draw_detail_rows(gfx, ctx, &sensors, text, sec)?;
 
         self.draw_process_list(
             gfx,
             ctx,
-            tr(lang, "Processus GPU", "GPU processes"),
-            tr(
-                lang,
-                "Aucune activité GPU par processus",
-                "No active GPU processes",
-            ),
+            lang.t("hw_gpu_processes"),
+            lang.t("hw_no_gpu_processes"),
             &data.gpu.top_processes,
             GPU_GREEN.with_alpha(0.20),
             text,
@@ -2449,20 +2294,20 @@ impl HardwarePanel {
         } else {
             0.0
         };
-        let pct = fmt_percent(pct_val);
+        let pct = format::percent_int(pct_val, lang);
         self.draw_header_metric(
             gfx,
             ctx,
             ICON_RAM,
             RAM_VIOLET,
-            tr(lang, "Mémoire", "Memory"),
+            lang.t("hw_memory"),
             Some(&pct),
         )?;
 
         // 2-col hero: Used | Available.
         if let Some(hero) = self.layout.hero {
-            let lbl_u = f.text(gfx, tr(lang, "Utilisée", "Used"), &f.label, 14.0, false)?;
-            let val_u = f.text(gfx, &fmt_bytes(mem.used_bytes, lang), &f.hero, 28.0, true)?;
+            let lbl_u = f.text(gfx, lang.t("hw_used"), &f.label, 14.0, false)?;
+            let val_u = f.text(gfx, &format::bytes(mem.used_bytes, lang), &f.hero, 28.0, true)?;
             gfx::draw_text(ctx, &lbl_u, hero.0, hero.1, muted)?;
             gfx::draw_text(ctx, &val_u, hero.0, hero.1 + 15.0, text)?;
 
@@ -2477,16 +2322,10 @@ impl HardwarePanel {
                 DIVIDER,
             )?;
             let rx = mid + 14.0;
-            let lbl_a = f.text(
-                gfx,
-                tr(lang, "Disponible", "Available"),
-                &f.label,
-                14.0,
-                false,
-            )?;
+            let lbl_a = f.text(gfx, lang.t("hw_available"), &f.label, 14.0, false)?;
             let val_a = f.text(
                 gfx,
-                &fmt_bytes(mem.available_bytes, lang),
+                &format::bytes(mem.available_bytes, lang),
                 &f.hero,
                 28.0,
                 true,
@@ -2536,12 +2375,12 @@ impl HardwarePanel {
         if let Some(leg) = self.layout.memory_legend {
             let cy = leg.1 + leg.3 / 2.0;
             draw_dot(ctx, leg.0 + 3.5, cy, 3.0, RAM_VIOLET)?;
-            let u_lbl = f.text(gfx, tr(lang, "Utilisée", "Used"), &f.caption, leg.3, false)?;
+            let u_lbl = f.text(gfx, lang.t("hw_used"), &f.caption, leg.3, false)?;
             gfx::draw_text(ctx, &u_lbl, leg.0 + 10.0, leg.1, muted)?;
 
             let cx = leg.0 + 10.0 + u_lbl.width + 14.0;
             draw_dot(ctx, cx + 3.5, cy, 3.0, RAM_CACHED)?;
-            let c_lbl = f.text(gfx, tr(lang, "En cache", "Cached"), &f.caption, leg.3, false)?;
+            let c_lbl = f.text(gfx, lang.t("hw_cached"), &f.caption, leg.3, false)?;
             gfx::draw_text(ctx, &c_lbl, cx + 10.0, leg.1, muted)?;
         }
 
@@ -2550,26 +2389,26 @@ impl HardwarePanel {
         // Real detail rows.
         let mut details: Vec<(&str, String)> = Vec::with_capacity(3);
         if mem.total_bytes > 0 {
-            details.push(("Total", fmt_bytes(mem.total_bytes, lang)));
+            details.push((lang.t("hw_total"), format::bytes(mem.total_bytes, lang)));
         }
         if mem.commit_used_bytes > 0 || mem.commit_total_bytes > 0 {
             let val = if mem.commit_total_bytes > 0 {
-                fmt_bytes_pair(mem.commit_used_bytes, mem.commit_total_bytes, lang)
+                format::bytes_pair(mem.commit_used_bytes, mem.commit_total_bytes, lang)
             } else {
-                fmt_bytes(mem.commit_used_bytes, lang)
+                format::bytes(mem.commit_used_bytes, lang)
             };
-            details.push((tr(lang, "Validée", "Committed"), val));
+            details.push((lang.t("hw_committed"), val));
         }
         if mem.cached_bytes > 0 {
-            details.push((tr(lang, "Cache", "Cached"), fmt_bytes(mem.cached_bytes, lang)));
+            details.push((lang.t("hw_cached"), format::bytes(mem.cached_bytes, lang)));
         }
         self.draw_detail_rows(gfx, ctx, &details, text, sec)?;
 
         self.draw_process_list(
             gfx,
             ctx,
-            tr(lang, "Processus principaux", "Top processes"),
-            tr(lang, "Aucun processus actif", "No active processes"),
+            lang.t("hw_top_processes"),
+            lang.t("hw_no_processes"),
             &mem.top_processes,
             RAM_VIOLET.with_alpha(0.22),
             text,
@@ -2605,9 +2444,9 @@ impl HardwarePanel {
         )?;
 
         let status_str = if net.connected {
-            tr(lang, "Connecté", "Connected")
+            lang.t("hw_connected")
         } else {
-            tr(lang, "Déconnecté", "Disconnected")
+            lang.t("hw_disconnected")
         };
         let status_block = f.text(gfx, status_str, &f.label, h.3, false)?;
         let status_x = h.0 + h.2 - status_block.width;
@@ -2638,10 +2477,10 @@ impl HardwarePanel {
         // 2-col hero with subtle vertical hairline divider: RX (blue) | TX (amber).
         if let Some(hero) = self.layout.hero {
             let down_arrow = f.text(gfx, "↓", &f.section, 14.0, false)?;
-            let rx_lbl = f.text(gfx, tr(lang, "Réception", "Download"), &f.label, 14.0, false)?;
+            let rx_lbl = f.text(gfx, lang.t("hw_download"), &f.label, 14.0, false)?;
             let rx_val = f.text(
                 gfx,
-                &fmt_rate(net.rx_bytes_per_sec, lang, false),
+                &format::rate(sanitize_f64(net.rx_bytes_per_sec).max(0.0), lang),
                 &f.hero,
                 28.0,
                 true,
@@ -2662,10 +2501,10 @@ impl HardwarePanel {
             )?;
             let right_x = mid + 14.0;
             let up_arrow = f.text(gfx, "↑", &f.section, 14.0, false)?;
-            let tx_lbl = f.text(gfx, tr(lang, "Envoi", "Upload"), &f.label, 14.0, false)?;
+            let tx_lbl = f.text(gfx, lang.t("hw_upload"), &f.label, 14.0, false)?;
             let tx_val = f.text(
                 gfx,
-                &fmt_rate(net.tx_bytes_per_sec, lang, false),
+                &format::rate(sanitize_f64(net.tx_bytes_per_sec).max(0.0), lang),
                 &f.hero,
                 28.0,
                 true,
@@ -2693,13 +2532,7 @@ impl HardwarePanel {
             let tx_pts = project_series(&net.tx_history, ceiling, plot, slots);
 
             if max_len == 0 {
-                let msg = f.text(
-                    gfx,
-                    tr(lang, "Collecte en cours…", "Collecting history…"),
-                    &f.caption,
-                    16.0,
-                    false,
-                )?;
+                let msg = f.text(gfx, lang.t("hw_waiting"), &f.caption, 16.0, false)?;
                 gfx::draw_text(
                     ctx,
                     &msg,
@@ -2713,7 +2546,7 @@ impl HardwarePanel {
             }
 
             if self.scrub_index.is_none() {
-                let ceil = f.text(gfx, &fmt_rate(ceiling, lang, true), &f.caption, 13.0, true)?;
+                let ceil = f.text(gfx, &format::rate(ceiling, lang), &f.caption, 13.0, true)?;
                 gfx::draw_text(ctx, &ceil, plot.0 + plot.2 - ceil.width, plot.1, muted)?;
             }
 
@@ -2723,18 +2556,52 @@ impl HardwarePanel {
                 let idx = idx.min(max_len - 1);
                 let age = max_len - 1 - idx;
                 let sx = sample_x(idx, max_len, plot, slots);
-                draw_line(
-                    ctx,
-                    sx,
-                    plot.1,
-                    sx,
-                    plot.1 + plot.3,
-                    1.0,
-                    Color::rgba(255, 255, 255, 145),
-                )?;
 
                 let rx_at = net.rx_history.len().checked_sub(1 + age);
                 let tx_at = net.tx_history.len().checked_sub(1 + age);
+                let rx_v = rx_at.and_then(|i| net.rx_history.get(i).copied()).unwrap_or(0.0);
+                let tx_v = tx_at.and_then(|i| net.tx_history.get(i).copied()).unwrap_or(0.0);
+                let b_rx_arrow = f.text(gfx, "↓ ", &f.caption, 18.0, false)?;
+                let b_rx_val = f.text(
+                    gfx,
+                    &format!("{}  ", format::rate(sanitize_f64(rx_v).max(0.0), lang)),
+                    &f.caption,
+                    18.0,
+                    true,
+                )?;
+                let b_tx_arrow = f.text(gfx, "↑ ", &f.caption, 18.0, false)?;
+                let b_tx_val = f.text(
+                    gfx,
+                    &format!(
+                        "{} · {}",
+                        format::rate(sanitize_f64(tx_v).max(0.0), lang),
+                        fmt_age(age, self.interval_ms, lang)
+                    ),
+                    &f.caption,
+                    18.0,
+                    true,
+                )?;
+                let parts = [
+                    (&b_rx_arrow, NET_RX_LIGHT),
+                    (&b_rx_val, text),
+                    (&b_tx_arrow, NET_TX_LIGHT),
+                    (&b_tx_val, text),
+                ];
+                let content_w: f32 = parts.iter().map(|(b, _)| b.width).sum();
+                let pill = scrub_pill_rect(plot, sx, content_w);
+                let line_top = scrub_line_top(plot, sx, pill);
+                if line_top < plot.1 + plot.3 {
+                    draw_line(
+                        ctx,
+                        sx,
+                        line_top,
+                        sx,
+                        plot.1 + plot.3,
+                        1.0,
+                        Color::rgba(255, 255, 255, 145),
+                    )?;
+                }
+
                 if let Some(ri) = rx_at
                     && let Some(&(px, py)) = rx_pts.get(ri)
                 {
@@ -2748,45 +2615,12 @@ impl HardwarePanel {
                     draw_dot(ctx, px, py, 2.3, NET_TX)?;
                 }
 
-                let rx_v = rx_at.and_then(|i| net.rx_history.get(i).copied()).unwrap_or(0.0);
-                let tx_v = tx_at.and_then(|i| net.tx_history.get(i).copied()).unwrap_or(0.0);
-                let b_rx_arrow = f.text(gfx, "↓ ", &f.caption, 18.0, false)?;
-                let b_rx_val = f.text(
-                    gfx,
-                    &format!("{}  ", fmt_rate(rx_v, lang, false)),
-                    &f.caption,
-                    18.0,
-                    true,
-                )?;
-                let b_tx_arrow = f.text(gfx, "↑ ", &f.caption, 18.0, false)?;
-                let b_tx_val = f.text(
-                    gfx,
-                    &format!("{} · {}", fmt_rate(tx_v, lang, false), fmt_age(age, lang)),
-                    &f.caption,
-                    18.0,
-                    true,
-                )?;
-                draw_scrub_pill(
-                    ctx,
-                    plot,
-                    sx,
-                    &[
-                        (&b_rx_arrow, NET_RX_LIGHT),
-                        (&b_rx_val, text),
-                        (&b_tx_arrow, NET_TX_LIGHT),
-                        (&b_tx_val, text),
-                    ],
-                )?;
+                draw_scrub_pill(ctx, pill, &parts)?;
             }
 
-            let left_ax = f.text(gfx, "-60 s", &f.caption, CHART_AXIS_H, true)?;
-            let right_ax = f.text(
-                gfx,
-                tr(lang, "Maintenant", "Now"),
-                &f.caption,
-                CHART_AXIS_H,
-                false,
-            )?;
+            let left_s = fmt_age(HISTORY_WINDOW, self.interval_ms, lang);
+            let left_ax = f.text(gfx, &left_s, &f.caption, CHART_AXIS_H, true)?;
+            let right_ax = f.text(gfx, lang.t("hw_now"), &f.caption, CHART_AXIS_H, false)?;
             gfx::draw_text(ctx, &left_ax, plot.0, self.layout.chart_axis_y, muted)?;
             gfx::draw_text(
                 ctx,
@@ -2799,11 +2633,11 @@ impl HardwarePanel {
 
         // Link speed detail row when present.
         if net.link_speed_bps > 0 {
-            let speed = fmt_link_speed(net.link_speed_bps, lang);
+            let speed = format::link_speed(net.link_speed_bps, lang);
             self.draw_detail_rows(
                 gfx,
                 ctx,
-                &[(tr(lang, "Vitesse de liaison", "Link speed"), speed)],
+                &[(lang.t("hw_link_speed"), speed)],
                 text,
                 sec,
             )?;
@@ -2813,20 +2647,14 @@ impl HardwarePanel {
         if let Some(card) = self.layout.since_boot_card {
             draw_module_card(ctx, card)?;
             let x = card.0 + 10.0;
-            let title = f.text(
-                gfx,
-                tr(lang, "Depuis le démarrage", "Since boot"),
-                &f.section,
-                16.0,
-                false,
-            )?;
+            let title = f.text(gfx, lang.t("hw_since_boot"), &f.section, 16.0, false)?;
             gfx::draw_text(ctx, &title, x, card.1 + 8.0, sec)?;
 
             let row_y = card.1 + 27.0;
             let down = f.text(gfx, "↓", &f.boot_value, 20.0, false)?;
             let rx_tot = f.text(
                 gfx,
-                &fmt_bytes(net.total_rx_bytes, lang),
+                &format::bytes(net.total_rx_bytes, lang),
                 &f.boot_value,
                 20.0,
                 true,
@@ -2838,7 +2666,7 @@ impl HardwarePanel {
             let up = f.text(gfx, "↑", &f.boot_value, 20.0, false)?;
             let tx_tot = f.text(
                 gfx,
-                &fmt_bytes(net.total_tx_bytes, lang),
+                &format::bytes(net.total_tx_bytes, lang),
                 &f.boot_value,
                 20.0,
                 true,
@@ -2853,7 +2681,7 @@ impl HardwarePanel {
 
 /// Synthetic hardware dataset for off-screen `--shot hardware:...` previews in debug builds.
 #[cfg(any(debug_assertions, test))]
-pub fn demo_data() -> Data {
+pub fn demo_data(lang: Lang) -> Data {
     let cpu_history: Vec<f32> = (0..60)
         .map(|i| {
             let t = i as f32 / 60.0;
@@ -2866,19 +2694,28 @@ pub fn demo_data() -> Data {
         46.0, 22.0, 68.0, 19.0, 34.0, 52.0, 14.0, 28.0, 88.0, 31.0, 18.0, 41.0, 25.0, 12.0, 36.0,
         29.0,
     ];
-    let gpu0_history: Vec<f32> = (0..60)
+    let mut gpu0_history: Vec<f32> = (0..60)
         .map(|i| {
             let t = i as f32 / 60.0;
             (36.0 + 18.0 * (t * 7.0).sin() + 7.0 * (t * 17.0).cos()).clamp(5.0, 95.0)
         })
         .collect();
-    let gpu1_history: Vec<f32> = (0..60)
+    if let Some(last) = gpu0_history.last_mut() {
+        *last = 38.0;
+    }
+    let mut gpu1_history: Vec<f32> = (0..60)
         .map(|i| (3.0 + 2.5 * ((i as f32) * 0.25).sin()).clamp(1.0, 12.0))
         .collect();
-    let mem_history: Vec<f32> = (0..60)
+    if let Some(last) = gpu1_history.last_mut() {
+        *last = 4.0;
+    }
+    let mut mem_history: Vec<f32> = (0..60)
         .map(|i| (44.0 + (i as f32 * 0.05) + 1.5 * ((i as f32) * 0.2).sin()).clamp(10.0, 95.0))
         .collect();
-    let rx_history: Vec<f64> = (0..60)
+    if let Some(last) = mem_history.last_mut() {
+        *last = 46.25;
+    }
+    let mut rx_history: Vec<f64> = (0..60)
         .map(|i| {
             let t = i as f64 / 60.0;
             let base = 3_600_000.0 + 2_200_000.0 * (t * 8.0).sin() + 1_400_000.0 * (t * 19.0).cos();
@@ -2886,7 +2723,10 @@ pub fn demo_data() -> Data {
             (base + burst).max(200_000.0)
         })
         .collect();
-    let tx_history: Vec<f64> = (0..60)
+    if let Some(last) = rx_history.last_mut() {
+        *last = 8_400_000.0;
+    }
+    let mut tx_history: Vec<f64> = (0..60)
         .map(|i| {
             let t = i as f64 / 60.0;
             let base = 650_000.0 + 380_000.0 * (t * 11.0).cos();
@@ -2894,8 +2734,12 @@ pub fn demo_data() -> Data {
             (base + burst).max(60_000.0)
         })
         .collect();
+    if let Some(last) = tx_history.last_mut() {
+        *last = 1_200_000.0;
+    }
 
     const GIB: u64 = 1u64 << 30;
+    const MIB: u64 = 1u64 << 20;
     Data {
         cpu: CpuData {
             name: "AMD Ryzen 9 7950X".into(),
@@ -2906,27 +2750,27 @@ pub fn demo_data() -> Data {
             top_processes: vec![
                 ProcessRow {
                     name: "Code.exe".into(),
-                    value_label: "11.4%".into(),
+                    value_label: format::percent_exact(11.4, lang),
                     share: 0.72,
                 },
                 ProcessRow {
                     name: "rustc.exe".into(),
-                    value_label: "8.2%".into(),
+                    value_label: format::percent_exact(8.2, lang),
                     share: 0.52,
                 },
                 ProcessRow {
                     name: "msedge.exe".into(),
-                    value_label: "4.6%".into(),
+                    value_label: format::percent_exact(4.6, lang),
                     share: 0.30,
                 },
                 ProcessRow {
                     name: "Discord.exe".into(),
-                    value_label: "1.9%".into(),
+                    value_label: format::percent_exact(1.9, lang),
                     share: 0.14,
                 },
                 ProcessRow {
                     name: "dwm.exe".into(),
-                    value_label: "1.1%".into(),
+                    value_label: format::percent_exact(1.1, lang),
                     share: 0.08,
                 },
             ],
@@ -2936,7 +2780,7 @@ pub fn demo_data() -> Data {
                 GpuCard {
                     name: "NVIDIA GeForce RTX 4080".into(),
                     integrated: false,
-                    usage: 38.0,
+                    usage: *gpu0_history.last().unwrap_or(&38.0),
                     vram_used_bytes: (6.2 * GIB as f64) as u64,
                     vram_total_bytes: 16 * GIB,
                     temperature_c: Some(58.0),
@@ -2948,7 +2792,7 @@ pub fn demo_data() -> Data {
                 GpuCard {
                     name: "AMD Radeon(TM) Graphics".into(),
                     integrated: true,
-                    usage: 4.0,
+                    usage: *gpu1_history.last().unwrap_or(&4.0),
                     vram_used_bytes: (0.4 * GIB as f64) as u64,
                     vram_total_bytes: 2 * GIB,
                     temperature_c: None,
@@ -2961,17 +2805,17 @@ pub fn demo_data() -> Data {
             top_processes: vec![
                 ProcessRow {
                     name: "dwm.exe".into(),
-                    value_label: "16.4%".into(),
+                    value_label: format::percent_exact(16.4, lang),
                     share: 0.65,
                 },
                 ProcessRow {
                     name: "msedge.exe".into(),
-                    value_label: "9.8%".into(),
+                    value_label: format::percent_exact(9.8, lang),
                     share: 0.40,
                 },
                 ProcessRow {
                     name: "Code.exe".into(),
-                    value_label: "4.2%".into(),
+                    value_label: format::percent_exact(4.2, lang),
                     share: 0.18,
                 },
             ],
@@ -2987,27 +2831,27 @@ pub fn demo_data() -> Data {
             top_processes: vec![
                 ProcessRow {
                     name: "msedge.exe".into(),
-                    value_label: "3.4 GB".into(),
+                    value_label: format::bytes((3.4 * GIB as f64) as u64, lang),
                     share: 0.78,
                 },
                 ProcessRow {
                     name: "Code.exe".into(),
-                    value_label: "2.1 GB".into(),
+                    value_label: format::bytes((2.1 * GIB as f64) as u64, lang),
                     share: 0.50,
                 },
                 ProcessRow {
                     name: "rust-analyzer.exe".into(),
-                    value_label: "1.6 GB".into(),
+                    value_label: format::bytes((1.6 * GIB as f64) as u64, lang),
                     share: 0.38,
                 },
                 ProcessRow {
                     name: "Discord.exe".into(),
-                    value_label: "780 MB".into(),
+                    value_label: format::bytes(780 * MIB, lang),
                     share: 0.20,
                 },
                 ProcessRow {
                     name: "explorer.exe".into(),
-                    value_label: "410 MB".into(),
+                    value_label: format::bytes(410 * MIB, lang),
                     share: 0.11,
                 },
             ],
@@ -3016,8 +2860,8 @@ pub fn demo_data() -> Data {
             connected: true,
             interface_name: "Ethernet".into(),
             is_wifi: false,
-            rx_bytes_per_sec: 8_400_000.0,
-            tx_bytes_per_sec: 1_200_000.0,
+            rx_bytes_per_sec: *rx_history.last().unwrap_or(&8_400_000.0),
+            tx_bytes_per_sec: *tx_history.last().unwrap_or(&1_200_000.0),
             link_speed_bps: 1_000_000_000,
             total_rx_bytes: (12.6 * GIB as f64) as u64,
             total_tx_bytes: (1.4 * GIB as f64) as u64,
@@ -3196,7 +3040,7 @@ mod tests {
         assert_layout_sound(&cpu_procs);
 
         // Multi-GPU switches heights when cards have different sensor sets.
-        let demo = demo_data();
+        let demo = demo_data(Lang::En);
         let gpu_discrete = compute_layout(Kind::Gpu, &demo, 0);
         let gpu_integrated = compute_layout(Kind::Gpu, &demo, 1);
         assert_eq!(gpu_discrete.gpu_pills.len(), 2);
@@ -3229,7 +3073,7 @@ mod tests {
 
     #[test]
     fn hit_testing_covers_tabs_gpu_cards_chart_and_footer() {
-        let data = demo_data();
+        let data = demo_data(Lang::En);
         let l = compute_layout(Kind::Gpu, &data, 0);
 
         // Every segmented tab hits its own Kind.
@@ -3281,16 +3125,17 @@ mod tests {
     }
 
     #[test]
-    fn formatting_respects_locale_and_units() {
-        assert_eq!(fmt_freq(4850.0, Lang::Fr), "4,85 GHz");
-        assert_eq!(fmt_freq(4850.0, Lang::En), "4.85 GHz");
-        assert_eq!(fmt_freq(850.0, Lang::En), "850 MHz");
-        assert_eq!(fmt_rate(8_400_000.0, Lang::Fr, false), "8,4 Mo/s");
-        assert_eq!(fmt_rate(8_400_000.0, Lang::En, false), "8.4 MB/s");
-        assert_eq!(fmt_rate(10_000_000.0, Lang::Fr, true), "10 Mo/s");
-        assert_eq!(fmt_link_speed(1_000_000_000, Lang::Fr), "1 Gbit/s");
-        assert_eq!(fmt_link_speed(2_500_000_000, Lang::En), "2.5 Gbps");
-        assert_eq!(fmt_link_speed(100_000_000, Lang::Fr), "100 Mbit/s");
+    fn formatting_and_gpu_labels_respect_locale_and_intervals() {
+        assert_eq!(fmt_cpu_freq(4850.0, Lang::Fr), "4,85 GHz");
+        assert_eq!(fmt_cpu_freq(4850.0, Lang::En), "4.85 GHz");
+        assert_eq!(fmt_cpu_freq(850.0, Lang::En), "850 MHz");
+        assert_eq!(fmt_age(0, 1000, Lang::Fr), "Maintenant");
+        assert_eq!(fmt_age(0, 1000, Lang::En), "Now");
+        assert_eq!(fmt_age(60, 1000, Lang::Fr), "-60 s");
+        assert_eq!(fmt_age(60, 500, Lang::En), "-30 s");
+        assert_eq!(fmt_age(3, 500, Lang::Fr), "-1,5 s");
+        assert_eq!(fmt_age(3, 500, Lang::En), "-1.5 s");
+        assert_eq!(fmt_age(60, 2000, Lang::En), "-2 min");
         assert_eq!(
             short_gpu_label(
                 &GpuCard {
@@ -3302,9 +3147,65 @@ mod tests {
             "RTX 4080"
         );
         assert_eq!(
-            short_gpu_label(&GpuCard::default(), 1),
-            "GPU 2"
+            short_gpu_label(
+                &GpuCard {
+                    name: "AMD Radeon(TM) Graphics".into(),
+                    ..Default::default()
+                },
+                1
+            ),
+            "Radeon Graphics"
         );
+        assert_eq!(
+            short_gpu_label(
+                &GpuCard {
+                    name: "Intel(R) Graphics".into(),
+                    ..Default::default()
+                },
+                1
+            ),
+            "Intel Graphics"
+        );
+        assert_eq!(
+            short_gpu_label(
+                &GpuCard {
+                    name: "AMD Radeon RX 7900 XTX".into(),
+                    ..Default::default()
+                },
+                0
+            ),
+            "RX 7900 XTX"
+        );
+        assert_eq!(short_gpu_label(&GpuCard::default(), 1), "GPU 2");
+
+        // Demo data formats process labels in the requested locale and aligns hero with last sample.
+        let fr = demo_data(Lang::Fr);
+        assert_eq!(fr.cpu.top_processes[0].value_label, "11,4 %");
+        assert_eq!(fr.memory.top_processes[0].value_label, "3,4 Go");
+        assert_eq!(fr.memory.top_processes[3].value_label, "780 Mo");
+        assert_eq!(
+            fr.network.rx_bytes_per_sec,
+            *fr.network.rx_history.last().unwrap()
+        );
+        assert_eq!(
+            fr.network.tx_bytes_per_sec,
+            *fr.network.tx_history.last().unwrap()
+        );
+    }
+
+    #[test]
+    fn wide_scrub_pill_clears_vertical_line_when_centered_over_anchor() {
+        let plot = (26.0, 100.0, 276.0, 74.0);
+        // Narrow pill fits to the right of anchor_x: vertical line spans full height.
+        let narrow = scrub_pill_rect(plot, 80.0, 60.0);
+        assert!(narrow.0 >= 88.0);
+        assert_eq!(scrub_line_top(plot, 80.0, narrow), plot.1);
+
+        // Wide dual-rate pill near mid-chart cannot fit on either side: centers and trims line top below pill.
+        let wide = scrub_pill_rect(plot, 164.0, 180.0);
+        assert!(wide.0 >= plot.0 + 1.0);
+        assert!(wide.0 + wide.2 <= plot.0 + plot.2 - 1.0 + 0.01);
+        assert_eq!(scrub_line_top(plot, 164.0, wide), wide.1 + wide.3 + 2.0);
     }
 
     #[test]
