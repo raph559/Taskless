@@ -6467,7 +6467,7 @@ impl App {
                 self.open_start(None, at, true);
             }
             Some(Zone::Start) => apps::win_shortcut(None),
-            Some(Zone::Stats) => {
+            Some(Zone::Stat(_)) => {
                 let ok = apps::try_launch("taskmgr.exe");
                 crate::log!(
                     "click: Task Manager -> {}",

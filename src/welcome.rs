@@ -2144,7 +2144,7 @@ fn draw_bar_preview(
     for label in preview_stats(c, examples) {
         let block = gfx.layout(&label, &words, h)?;
         let w = block.width;
-        pieces.push((Zone::Stats, Some((block, 0.)), w));
+        pieces.push((Zone::Stat(topbar::StatKind::Cpu), Some((block, 0.)), w));
     }
     let ink = |zone, block: gfx::TextBlock| {
         let (offset, width) = block.ink();

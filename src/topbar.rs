@@ -37,11 +37,31 @@ const SAMPLE_ROWS: i32 = 8;
 /// Tray icons are drawn at the small icon size (DIPs).
 pub const TRAY_ICON: f32 = 16.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatKind {
+    Cpu,
+    Gpu,
+    Memory,
+    Network,
+}
+
+impl StatKind {
+    pub fn from_module(name: &str) -> Option<Self> {
+        match name {
+            "cpu" | "cpu_freq" => Some(Self::Cpu),
+            "gpu" | "gpu_temp" | "gpu_power" | "vram" => Some(Self::Gpu),
+            "ram" => Some(Self::Memory),
+            "net" | "net_down" | "net_up" => Some(Self::Network),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Zone {
     Start,
     App,
-    Stats,
+    Stat(StatKind),
     /// A tray icon: its index in `Content::tray`.
     Tray(usize),
     /// The arrow that opens the tray icons kept out of the bar.
@@ -404,7 +424,7 @@ pub(crate) const CAPSULE_GAP: f32 = 8.0;
 fn group_of(zone: Zone) -> u8 {
     match zone {
         Zone::Start | Zone::App => 0,
-        Zone::Stats => 1,
+        Zone::Stat(_) => 1,
         _ => 2,
     }
 }
@@ -832,6 +852,9 @@ impl TopBar {
         }
         let left_count = pieces.len();
         for (name, text) in &c.modules {
+            let Some(kind) = StatKind::from_module(name) else {
+                continue;
+            };
             let b = self.text(gfx, text, DWRITE_FONT_WEIGHT_MEDIUM, &self.font.clone())?;
             let reserve = self.text(
                 gfx,
@@ -840,7 +863,7 @@ impl TopBar {
                 &self.font.clone(),
             )?;
             let w = b.width.max(reserve.width);
-            pieces.push((Zone::Stats, Piece::Text(b, self.text), w));
+            pieces.push((Zone::Stat(kind), Piece::Text(b, self.text), w));
         }
         // Tray icons, after the stats and before the system status icons,
         // like extras in the macOS menu bar; the arrow to the others first,
@@ -907,7 +930,7 @@ impl TopBar {
             }
             Ok(())
         })?;
-        // Highlight each stat independently. All stats open Task Manager.
+        // Highlight each stat independently.
         let around = |x: f32, w: f32| {
             if capsules.is_empty() {
                 gfx::rect(x - 6.0, 3.0, w + 12.0, h - 6.0)
@@ -923,8 +946,12 @@ impl TopBar {
         // Reserve each stat's widest value but centre the highlight on its
         // actual text. Align the first and last stats to the outer edges to
         // keep the capsule padding even. Centre the others in their slots.
-        let first_stat = pieces.iter().position(|(zone, _, _)| *zone == Zone::Stats);
-        let last_stat = pieces.iter().rposition(|(zone, _, _)| *zone == Zone::Stats);
+        let first_stat = pieces
+            .iter()
+            .position(|(zone, _, _)| matches!(zone, Zone::Stat(_)));
+        let last_stat = pieces
+            .iter()
+            .rposition(|(zone, _, _)| matches!(zone, Zone::Stat(_)));
         let text_x = |i: usize, x: f32, w: f32, bw: f32| {
             if Some(i) == last_stat {
                 x + w - bw
@@ -1226,16 +1253,9 @@ impl TopBar {
     }
 
     /// The hovered piece's rectangle: the one of the hovered zone under the
-    /// pointer (a zone may have several, the stats one per stat).
+    /// pointer (a zone may have several, e.g. GPU and VRAM share `StatKind::Gpu`).
     fn hover_rect(&self) -> Option<D2D_RECT_F> {
-        let zone = self.hover?;
-        let mut mine = self.zones.iter().enumerate().filter(|(_, (z, _))| *z == zone);
-        let first = mine.clone().next().map(|(i, _)| i);
-        let i = mine
-            .find(|(_, (_, r))| self.hover_x >= r.left && self.hover_x < r.right)
-            .map(|(i, _)| i)
-            .or(first)?;
-        self.pills.get(i).copied()
+        hover_pill(&self.zones, &self.pills, self.hover?, self.hover_x)
     }
 
     pub fn hovered(&self) -> Option<Zone> {
@@ -1294,6 +1314,16 @@ impl TopBar {
             x: wr.left + ((r.left + r.right) / 2.0 * self.scale) as i32,
             y: wr.bottom,
         }
+    }
+
+    /// Bottom-centre screen point under the specific stat pill at client `x_px`.
+    #[allow(dead_code)]
+    pub fn pill_anchor(&self, x_px: i32) -> Option<POINT> {
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        pill_anchor_at(&self.zones, &self.pills, wr, self.scale, x_px)
     }
 
     /// The tray arrow at `x` (DIPs), `w` wide, made or drawn again if its
@@ -1384,6 +1414,47 @@ impl TopBar {
             y: wr.bottom,
         }
     }
+}
+
+/// The hovered piece's pill rectangle: the one of `zone` under `hover_x`
+/// (modules that share a `StatKind`, such as GPU and VRAM, each highlight
+/// independently).
+fn hover_pill(
+    zones: &[(Zone, D2D_RECT_F)],
+    pills: &[D2D_RECT_F],
+    zone: Zone,
+    hover_x: f32,
+) -> Option<D2D_RECT_F> {
+    let mut mine = zones.iter().enumerate().filter(|(_, (z, _))| *z == zone);
+    let first = mine.clone().next().map(|(i, _)| i);
+    let i = mine
+        .find(|(_, (_, r))| hover_x >= r.left && hover_x < r.right)
+        .map(|(i, _)| i)
+        .or(first)?;
+    pills.get(i).copied()
+}
+
+/// Bottom-centre screen point (with `y = wr.bottom`) of the specific stat
+/// pill under client pixel coordinate `x_px`.
+fn pill_anchor_at(
+    zones: &[(Zone, D2D_RECT_F)],
+    pills: &[D2D_RECT_F],
+    wr: RECT,
+    scale: f32,
+    x_px: i32,
+) -> Option<POINT> {
+    if scale <= 0.0 {
+        return None;
+    }
+    let x = x_px as f32 / scale;
+    let i = zones
+        .iter()
+        .position(|(z, r)| matches!(z, Zone::Stat(_)) && x >= r.left && x < r.right)?;
+    let pill = pills.get(i).copied().unwrap_or(zones[i].1);
+    Some(POINT {
+        x: wr.left + ((pill.left + pill.right) / 2.0 * scale).round() as i32,
+        y: wr.bottom,
+    })
 }
 
 /// Lays the pieces out in a row: the first `left` pieces at the start, the
@@ -1823,5 +1894,118 @@ mod tests {
         }
         keep_background(&mut px, Color::rgba(30, 30, 35, 255));
         assert!(px[99 * 4] > px[0]);
+    }
+
+    #[test]
+    fn stat_kind_maps_every_module() {
+        assert_eq!(StatKind::from_module("cpu"), Some(StatKind::Cpu));
+        assert_eq!(StatKind::from_module("cpu_freq"), Some(StatKind::Cpu));
+        assert_eq!(StatKind::from_module("gpu"), Some(StatKind::Gpu));
+        assert_eq!(StatKind::from_module("gpu_temp"), Some(StatKind::Gpu));
+        assert_eq!(StatKind::from_module("gpu_power"), Some(StatKind::Gpu));
+        assert_eq!(StatKind::from_module("vram"), Some(StatKind::Gpu));
+        assert_eq!(StatKind::from_module("ram"), Some(StatKind::Memory));
+        assert_eq!(StatKind::from_module("net"), Some(StatKind::Network));
+        assert_eq!(StatKind::from_module("net_down"), Some(StatKind::Network));
+        assert_eq!(StatKind::from_module("net_up"), Some(StatKind::Network));
+        assert_eq!(StatKind::from_module("unknown"), None);
+        assert_eq!(StatKind::from_module(""), None);
+    }
+
+    #[test]
+    fn stats_share_one_capsule_regardless_of_kind() {
+        let pieces = vec![
+            (Zone::Start, (), 16.0),
+            (Zone::App, (), 60.0),
+            (Zone::Stat(StatKind::Cpu), (), 60.0),
+            (Zone::Stat(StatKind::Gpu), (), 60.0),
+            (Zone::Stat(StatKind::Gpu), (), 80.0),
+            (Zone::Stat(StatKind::Memory), (), 60.0),
+            (Zone::Stat(StatKind::Network), (), 100.0),
+            (Zone::Control, (), 16.0),
+            (Zone::Clock, (), 70.0),
+        ];
+        let (_xs, capsules) = layout_row(1200.0, 32.0, &pieces, 2, true).unwrap();
+        // Group 0 (Start+App), Group 1 (all stats in one capsule), Group 2 (Control+Clock).
+        assert_eq!(capsules.len(), 3);
+    }
+
+    #[test]
+    fn hover_pill_distinguishes_shared_stat_kind_pills() {
+        let gpu_zone = gfx::rect(500.0, 4.0, 70.0, 24.0);
+        let gpu_pill = gfx::rect(504.0, 4.0, 62.0, 24.0);
+        let vram_zone = gfx::rect(586.0, 4.0, 96.0, 24.0);
+        let vram_pill = gfx::rect(594.0, 4.0, 88.0, 24.0);
+        let zones = vec![
+            (Zone::Start, gfx::rect(8.0, 4.0, 28.0, 24.0)),
+            (Zone::Stat(StatKind::Gpu), gpu_zone),
+            (Zone::Stat(StatKind::Gpu), vram_zone),
+            (Zone::Clock, gfx::rect(1100.0, 4.0, 80.0, 24.0)),
+        ];
+        let pills = vec![
+            gfx::rect(8.0, 4.0, 28.0, 24.0),
+            gpu_pill,
+            vram_pill,
+            gfx::rect(1100.0, 4.0, 80.0, 24.0),
+        ];
+
+        let over_gpu = hover_pill(&zones, &pills, Zone::Stat(StatKind::Gpu), 530.0).unwrap();
+        assert_eq!((over_gpu.left, over_gpu.right), (gpu_pill.left, gpu_pill.right));
+
+        let over_vram = hover_pill(&zones, &pills, Zone::Stat(StatKind::Gpu), 620.0).unwrap();
+        assert_eq!(
+            (over_vram.left, over_vram.right),
+            (vram_pill.left, vram_pill.right)
+        );
+    }
+
+    #[test]
+    fn pill_anchor_targets_clicked_stat_pill_with_dpi_and_monitor_offset() {
+        let gpu_zone = gfx::rect(500.0, 4.0, 70.0, 24.0);
+        let gpu_pill = gfx::rect(500.0, 4.0, 60.0, 24.0); // centre = 530 DIP
+        let vram_zone = gfx::rect(586.0, 4.0, 96.0, 24.0);
+        let vram_pill = gfx::rect(598.0, 4.0, 84.0, 24.0); // centre = 640 DIP
+        let zones = vec![
+            (Zone::Start, gfx::rect(8.0, 4.0, 28.0, 24.0)),
+            (Zone::Stat(StatKind::Gpu), gpu_zone),
+            (Zone::Stat(StatKind::Gpu), vram_zone),
+            (Zone::Clock, gfx::rect(1100.0, 4.0, 80.0, 24.0)),
+        ];
+        let pills = vec![
+            gfx::rect(8.0, 4.0, 28.0, 24.0),
+            gpu_pill,
+            vram_pill,
+            gfx::rect(1100.0, 4.0, 80.0, 24.0),
+        ];
+        let wr = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 48,
+        };
+        let scale = 1.5;
+
+        // Clicking GPU anchors under GPU's visual pill (530 * 1.5 = 795).
+        let gpu_pt = pill_anchor_at(&zones, &pills, wr, scale, (520.0 * scale) as i32).unwrap();
+        assert_eq!(gpu_pt, POINT { x: 1920 + 795, y: 48 });
+
+        // Clicking VRAM (even in its reserved left padding at 590 DIP) anchors
+        // under VRAM's visual pill (640 * 1.5 = 960), not GPU's.
+        let vram_pt = pill_anchor_at(&zones, &pills, wr, scale, (590.0 * scale) as i32).unwrap();
+        assert_eq!(vram_pt, POINT { x: 1920 + 960, y: 48 });
+
+        // Gap between pills and non-stat zones return None.
+        assert_eq!(
+            pill_anchor_at(&zones, &pills, wr, scale, (578.0 * scale) as i32),
+            None
+        );
+        assert_eq!(
+            pill_anchor_at(&zones, &pills, wr, scale, (20.0 * scale) as i32),
+            None
+        );
+        assert_eq!(
+            pill_anchor_at(&zones, &pills, wr, scale, (1120.0 * scale) as i32),
+            None
+        );
     }
 }
