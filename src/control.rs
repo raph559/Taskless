@@ -688,13 +688,18 @@ impl RoundButton {
                 gfx::draw_text(ctx, &block, (ROUND - w) / 2.0 - left, 0.0, ink)
             })?;
             let v = gfx.sprite(&surface)?;
-            gfx.implicit(&v.cast()?, &["Opacity"], Motion::Panels.ms(MUTE_FADE_MS))?;
             body.Children()?.InsertAtTop(&v)?;
             Ok(v)
         };
         let off = face(Color::rgba(255, 255, 255, 34), text)?;
         let on = face(RADIO_ON, Color::rgba(255, 255, 255, 255))?;
+        // Off until the radio says otherwise, without a fade: set before
+        // the crossfade is attached, or the blue face showed as the panel
+        // opened and faded away.
         on.SetOpacity(0.0)?;
+        for v in [&on, &off] {
+            gfx.implicit(&v.cast()?, &["Opacity"], Motion::Panels.ms(MUTE_FADE_MS))?;
+        }
         parent.Children()?.InsertAtTop(&body)?;
         Ok(Self { body, on, off, hovered: std::cell::Cell::new(false) })
     }
