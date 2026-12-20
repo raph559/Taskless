@@ -2,6 +2,23 @@
 
 Last updated: 2026-12-20.
 
+## Calendar: centred days, month slides, month and year pickers (2026-12-20)
+
+- Day numbers were top-aligned in their 30-pixel row while their circle
+  was centred: digits now sit at the circle's ink centre, week numbers on
+  the same line.
+- The days, week numbers and weekday row are two pages: changing month
+  slides the new month in from its side while the old one slides away
+  and fades (260 and 180 ms, `Motion::Panels`). Checked midway with
+  `--shot calendar ... snap:`.
+- Clicking the month's name zooms out to the year's months, then to the
+  decade's years (one more each side); picking zooms back in. The arrows,
+  the wheel and Escape follow the level shown.
+- The time zone shows its localized name from Windows's ICU ("Heure
+  normale d’Europe centrale (UTC+1)") instead of the registry key name.
+- Control Center: the Wi-Fi and Bluetooth buttons no longer show their
+  blue face for 260 ms as the panel opens.
+
 ## Clock & Calendar panel, update checker, interactive site, and adaptive bar fix (2026-12-20)
 
 - Clicking the top-bar clock now opens a native frosted-glass Clock &

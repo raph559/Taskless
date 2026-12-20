@@ -46,7 +46,11 @@ pub const CLOSE_MS: i64 = 120;
 
 const OPEN_MS: i64 = 190;
 const HOVER_MS: i64 = 110;
-const MONTH_FADE_MS: i64 = 120;
+/// A month's days slide in from the side it comes from, as the last
+/// month's slide away, over this distance (DIPs).
+const MONTH_IN_MS: i64 = 260;
+const MONTH_OUT_MS: i64 = 180;
+const MONTH_SLIDE: f32 = 34.0;
 const WHEEL_STEP: i32 = 120;
 const MAX_WORLD_CLOCKS: usize = 8;
 
@@ -82,6 +86,8 @@ const DAY_ROWS: usize = 6;
 const DAY_COLS: usize = 7;
 const DAY_ROW_H: f32 = 30.0;
 const DAY_CIRCLE: f32 = 28.0;
+/// A month's or a year's pill in the zoomed-out views.
+const PICK_H: f32 = 36.0;
 
 const WC_PAD_X: f32 = 12.0;
 const WC_PAD_TOP: f32 = 9.0;
@@ -180,8 +186,35 @@ enum Hit {
     PrevMonth,
     NextMonth,
     Day(usize),
+    /// The month's or the year's name: zooms out.
+    Title,
+    /// A month or a year of the zoomed-out views, by place (0 to 11).
+    Pick(usize),
     Notifications,
     DateTimeSettings,
+}
+
+/// What the calendar card shows: a month's days, a year's months, or a
+/// decade's years with one on each side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Zoom {
+    Days,
+    Months,
+    Years,
+}
+
+/// The years shown around `year`: its decade, one more on each side.
+fn decade_start(year: i32) -> i32 {
+    year - year.rem_euclid(10) - 1
+}
+
+/// The title of a zoomed-out view.
+fn zoom_title(zoom: Zoom, year: i32, month: u32, lang: Lang) -> String {
+    match zoom {
+        Zoom::Days => format_month_year(year, month, lang),
+        Zoom::Months => year.to_string(),
+        Zoom::Years => format!("{} – {}", decade_start(year) + 1, decade_start(year) + 10),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,7 +617,58 @@ fn format_utc_offset(offset_minutes: i32) -> String {
     }
 }
 
-fn local_timezone_label() -> String {
+type IcuIanaFn = unsafe extern "C" fn(*const u16, i32, *const u8, *mut u16, i32, *mut i32) -> i32;
+type IcuOpenFn = unsafe extern "C" fn(*const u16, i32, *const u8, i32, *mut i32) -> *mut core::ffi::c_void;
+type IcuNameFn =
+    unsafe extern "C" fn(*const core::ffi::c_void, i32, *const u8, *mut u16, i32, *mut i32) -> i32;
+type IcuCloseFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+
+/// A Windows time zone's name for people, in `locale`: "heure normale
+/// d’Europe centrale" for "Romance Standard Time". Windows names its zones
+/// by registry key, in English, whatever its language: the ICU it ships
+/// (Windows 10 1903 and later) has the real names. None without it.
+fn zone_name(key: &str, daylight: bool, locale: &str) -> Option<String> {
+    struct Icu {
+        iana: IcuIanaFn,
+        open: IcuOpenFn,
+        name: IcuNameFn,
+        close: IcuCloseFn,
+    }
+    static ICU: OnceLock<Option<Icu>> = OnceLock::new();
+    let icu = ICU
+        .get_or_init(|| unsafe {
+            let dll = [w!("icu.dll")];
+            Some(Icu {
+                iana: std::mem::transmute::<*const (), IcuIanaFn>(lookup_proc(&dll, s!("ucal_getTimeZoneIDForWindowsID"))?),
+                open: std::mem::transmute::<*const (), IcuOpenFn>(lookup_proc(&dll, s!("ucal_open"))?),
+                name: std::mem::transmute::<*const (), IcuNameFn>(lookup_proc(&dll, s!("ucal_getTimeZoneDisplayName"))?),
+                close: std::mem::transmute::<*const (), IcuCloseFn>(lookup_proc(&dll, s!("ucal_close"))?),
+            })
+        })
+        .as_ref()?;
+    let key: Vec<u16> = key.encode_utf16().collect();
+    let locale: Vec<u8> = locale.replace('-', "_").bytes().chain([0]).collect();
+    let mut zone = [0u16; 64];
+    let mut status = 0;
+    unsafe {
+        let n = (icu.iana)(key.as_ptr(), key.len() as i32, std::ptr::null(), zone.as_mut_ptr(), zone.len() as i32, &mut status);
+        if status > 0 || n <= 0 {
+            return None;
+        }
+        let calendar = (icu.open)(zone.as_ptr(), n, locale.as_ptr(), 0, &mut status);
+        if status > 0 || calendar.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 128];
+        // UCAL_STANDARD or UCAL_DST.
+        let kind = if daylight { 2 } else { 0 };
+        let n = (icu.name)(calendar, kind, locale.as_ptr(), name.as_mut_ptr(), name.len() as i32, &mut status);
+        (icu.close)(calendar);
+        (status <= 0 && n > 0).then(|| String::from_utf16_lossy(&name[..n as usize]))
+    }
+}
+
+fn local_timezone_label(locale: &str) -> String {
     let Some(get_fn) = tz_api().get_dynamic else {
         return String::new();
     };
@@ -604,6 +688,10 @@ fn local_timezone_label() -> String {
         ),
         _ => (wide_z(&info.standard_name), info.bias),
     };
+    let key = wide_z(&info.time_zone_key_name);
+    let name = zone_name(&key, state == TIME_ZONE_ID_DAYLIGHT, locale)
+        .map(|n| capitalize_first(&n))
+        .unwrap_or(name);
     // Windows Bias satisfies UTC = local + bias, so UTC offset is -effective_bias.
     let utc = format_utc_offset(-effective_bias);
     let name = name.trim();
@@ -895,7 +983,7 @@ pub fn collect_data(locale: &str, time_format: &str, world_clocks: &[String], la
     let loc = effective_locale(locale, lang);
     let time_text = format_system_time(&local, loc, time_format);
     let date_text = format_system_date(&local, loc, lang);
-    let timezone_label = local_timezone_label();
+    let timezone_label = local_timezone_label(loc);
     let today = Date {
         year: local.wYear as i32,
         month: local.wMonth as u32,
@@ -955,6 +1043,41 @@ struct Layout {
 
 fn inside(r: Rect, x: f32, y: f32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+/// Under the card's header: what changes with the month or the zoom.
+fn page_area(l: &Layout) -> Rect {
+    (
+        l.calendar_card.0 + CAL_PAD_X,
+        l.weekday_y,
+        l.calendar_card.2 - 2.0 * CAL_PAD_X,
+        l.grid_y + DAY_ROWS as f32 * DAY_ROW_H - l.weekday_y,
+    )
+}
+
+/// The twelve months or years of a zoomed-out view: 4 by 3.
+fn pick_cells(l: &Layout) -> [Rect; 12] {
+    let (x, y, w, h) = page_area(l);
+    let (cw, ch) = (w / 4.0, h / 3.0);
+    std::array::from_fn(|i| {
+        let (col, row) = ((i % 4) as f32, (i / 4) as f32);
+        (x + col * cw + 3.0, y + row * ch + (ch - PICK_H) / 2.0, cw - 6.0, PICK_H)
+    })
+}
+
+/// Where to draw `block` for its ink to sit at the centre of `r`: digits
+/// sit high in their line box, and "1" is narrower than its advance.
+fn ink_centred(block: &TextBlock, r: Rect) -> (f32, f32) {
+    let (mut left, mut top, mut w, mut h) = (0.0, 0.0, block.width, r.3);
+    unsafe {
+        if let Ok(o) = block.layout.GetOverhangMetrics() {
+            let (right, bottom) = (block.layout.GetMaxWidth() + o.right, block.layout.GetMaxHeight() + o.bottom);
+            if right > -o.left && bottom > -o.top {
+                (left, top, w, h) = (-o.left, -o.top, right + o.left, bottom + o.top);
+            }
+        }
+    }
+    (r.0 + (r.2 - w) / 2.0 - left, r.1 + (r.3 - h) / 2.0 - top)
 }
 
 fn day_circle_rect(cell: Rect) -> Rect {
@@ -1121,6 +1244,21 @@ impl Layout {
             return Some(Hit::DateTimeSettings);
         }
         None
+    }
+
+    /// `hit_test` for the view shown, `title_w` being its title's width.
+    fn hit_at(&self, x: f32, y: f32, zoom: Zoom, title_w: f32) -> Option<Hit> {
+        let title = (self.cal_title.0 - 6.0, self.cal_title.1, title_w + 12.0, self.cal_title.3);
+        if zoom != Zoom::Years && inside(title, x, y) {
+            return Some(Hit::Title);
+        }
+        match (zoom, self.hit_test(x, y)) {
+            (Zoom::Days, hit) => hit,
+            (_, Some(Hit::Day(_))) | (_, None) => {
+                pick_cells(self).iter().position(|&c| inside(c, x, y)).map(Hit::Pick)
+            }
+            (_, hit) => hit,
+        }
     }
 
     fn focus_rect(&self, focus: Focus) -> Option<(Rect, f32)> {
@@ -1406,6 +1544,9 @@ pub struct CalendarPanel {
     data: Data,
     view_year: i32,
     view_month: u32,
+    zoom: Zoom,
+    /// The title's width, for its hover and clicks.
+    title_w: f32,
     selected: Option<Date>,
     cells: [DayCell; DAY_ROWS * DAY_COLS],
     weeks: [u32; DAY_ROWS],
@@ -1424,6 +1565,11 @@ pub struct CalendarPanel {
     hover_clip: CompositionRoundedRectangleGeometry,
     content: SpriteVisual,
     surface: CompositionDrawingSurface,
+    /// The month's days, two pages to slide one over the other, clipped
+    /// to their area. `front` is the one shown.
+    days: ContainerVisual,
+    pages: [(SpriteVisual, CompositionDrawingSurface); 2],
+    front: usize,
     formats: Formats,
     _target: DesktopWindowTarget,
 }
@@ -1515,10 +1661,21 @@ impl CalendarPanel {
         let surface = gfx.surface(pw, ph)?;
         let content = gfx.sprite(&surface)?;
         content_box.Children()?.InsertAtTop(&content)?;
+        let days = c.CreateContainerVisual()?;
+        days.SetClip(&c.CreateInsetClip()?)?;
+        content_box.Children()?.InsertAtTop(&days)?;
+        let page = || -> Result<(SpriteVisual, CompositionDrawingSurface)> {
+            let surface = gfx.surface(1.0, 1.0)?;
+            let visual = gfx.sprite(&surface)?;
+            days.Children()?.InsertAtTop(&visual)?;
+            Ok((visual, surface))
+        };
+        let pages = [page()?, page()?];
+        pages[1].0.SetOpacity(0.0)?;
 
         let formats = Formats::new(gfx, config)?;
 
-        let this = Self {
+        let mut this = Self {
             hwnd,
             previous,
             lang,
@@ -1530,6 +1687,8 @@ impl CalendarPanel {
             data,
             view_year,
             view_month,
+            zoom: Zoom::Days,
+            title_w: 0.0,
             selected: None,
             cells,
             weeks,
@@ -1548,6 +1707,9 @@ impl CalendarPanel {
             hover_clip,
             content,
             surface,
+            days,
+            pages,
+            front: 0,
             formats,
             _target: target,
         };
@@ -1640,7 +1802,7 @@ impl CalendarPanel {
         self.pointer = Some((x_px, y_px));
         let (x, y) = self.to_dips(x_px, y_px);
 
-        let hit = self.layout.hit_test(x, y);
+        let hit = self.layout.hit_at(x, y, self.zoom, self.title_w);
         self.set_hovered(hit)?;
 
         if self.kb_focus_visible {
@@ -1676,7 +1838,22 @@ impl CalendarPanel {
 
     pub fn on_click(&mut self, gfx: &Gfx, x_px: i32, y_px: i32) -> Result<Action> {
         let (x, y) = self.to_dips(x_px, y_px);
-        match self.layout.hit_test(x, y) {
+        match self.layout.hit_at(x, y, self.zoom, self.title_w) {
+            Some(Hit::Title) => {
+                let out = if self.zoom == Zoom::Days { Zoom::Months } else { Zoom::Years };
+                self.zoom_to(gfx, out)?;
+                Ok(Action::None)
+            }
+            Some(Hit::Pick(i)) => {
+                if self.zoom == Zoom::Months {
+                    self.view_month = i as u32 + 1;
+                    self.zoom_to(gfx, Zoom::Days)?;
+                } else {
+                    self.view_year = decade_start(self.view_year) + i as i32;
+                    self.zoom_to(gfx, Zoom::Months)?;
+                }
+                Ok(Action::None)
+            }
             Some(Hit::Today) => {
                 self.jump_today(gfx)?;
                 Ok(Action::None)
@@ -1692,12 +1869,12 @@ impl CalendarPanel {
             Some(Hit::Day(idx)) => {
                 let cell = self.cells[idx];
                 if !cell.in_month {
+                    let from = (self.view_year, self.view_month);
                     self.view_year = cell.date.year;
                     self.view_month = cell.date.month;
                     self.selected = if cell.is_today { None } else { Some(cell.date) };
                     self.rebuild_grid_and_layout(gfx)?;
-                    self.redraw(gfx)?;
-                    self.play_month_fade(gfx)?;
+                    self.slide_month(gfx, from)?;
                 } else {
                     self.selected = if cell.is_today || self.selected == Some(cell.date) {
                         None
@@ -1716,6 +1893,10 @@ impl CalendarPanel {
 
     pub fn on_key(&mut self, gfx: &Gfx, vk: VIRTUAL_KEY) -> Result<Action> {
         match vk {
+            VK_ESCAPE if self.zoom != Zoom::Days => {
+                self.zoom_to(gfx, Zoom::Days)?;
+                Ok(Action::None)
+            }
             VK_ESCAPE => Ok(Action::Close),
             VK_LEFT | VK_PRIOR => {
                 self.navigate_month(gfx, -1)?;
@@ -1852,32 +2033,41 @@ impl CalendarPanel {
     }
 
     fn navigate_month(&mut self, gfx: &Gfx, delta: i32) -> Result<()> {
+        // A year at a time among the months, ten among the years.
+        let delta = match self.zoom {
+            Zoom::Days => delta,
+            Zoom::Months => delta * 12,
+            Zoom::Years => delta * 120,
+        };
         let (y, m) = step_month(self.view_year, self.view_month, delta);
         if (y, m) == (self.view_year, self.view_month) {
             return Ok(());
         }
+        let from = (self.view_year, self.view_month);
         self.view_year = y;
         self.view_month = m;
         self.rebuild_grid_and_layout(gfx)?;
-        self.redraw(gfx)?;
-        self.play_month_fade(gfx)
+        self.slide_month(gfx, from)
     }
 
     fn jump_today(&mut self, gfx: &Gfx) -> Result<()> {
-        let changed = !self.is_viewing_today_month() || self.selected.is_some();
+        let changed = !self.is_viewing_today_month() || self.selected.is_some() || self.zoom != Zoom::Days;
         if !changed {
             return Ok(());
         }
-        let month_changed = !self.is_viewing_today_month();
+        let from = (self.view_year, self.view_month);
         self.view_year = self.data.today.year;
         self.view_month = self.data.today.month;
         self.selected = None;
-        self.rebuild_grid_and_layout(gfx)?;
-        self.redraw(gfx)?;
-        if month_changed {
-            self.play_month_fade(gfx)?;
+        if self.zoom != Zoom::Days {
+            return self.zoom_to(gfx, Zoom::Days);
         }
-        Ok(())
+        self.rebuild_grid_and_layout(gfx)?;
+        if from == (self.view_year, self.view_month) {
+            self.redraw(gfx)
+        } else {
+            self.slide_month(gfx, from)
+        }
     }
 
     fn rebuild_grid_and_layout(&mut self, gfx: &Gfx) -> Result<()> {
@@ -1891,7 +2081,7 @@ impl CalendarPanel {
         self.weeks = weeks;
         let next = compute_layout(
             !self.data.timezone_label.trim().is_empty(),
-            !self.is_viewing_today_month(),
+            !self.is_viewing_today_month() || self.zoom != Zoom::Days,
             self.data.world_clocks.len(),
             self.lang,
         );
@@ -1930,7 +2120,7 @@ impl CalendarPanel {
         }
         if let Some((x_px, y_px)) = self.pointer {
             let (x, y) = self.to_dips(x_px, y_px);
-            let hit = self.layout.hit_test(x, y);
+            let hit = self.layout.hit_at(x, y, self.zoom, self.title_w);
             self.set_hovered(hit)?;
         }
         Ok(())
@@ -1951,6 +2141,11 @@ impl CalendarPanel {
                     Some((day_circle_rect(self.layout.day_cells[idx]), DAY_CIRCLE / 2.0))
                 }
             }
+            Some(Hit::Title) => {
+                let t = self.layout.cal_title;
+                Some(((t.0 - 6.0, t.1, self.title_w + 12.0, t.3), 7.0))
+            }
+            Some(Hit::Pick(i)) => Some((pick_cells(&self.layout)[i], PICK_H / 2.0)),
             Some(Hit::Notifications) => Some((self.layout.notifications_btn, 9.0)),
             Some(Hit::DateTimeSettings) => Some((self.layout.datetime_btn, 9.0)),
             None => None,
@@ -1984,15 +2179,226 @@ impl CalendarPanel {
         }
     }
 
-    fn play_month_fade(&self, gfx: &Gfx) -> Result<()> {
-        let fade = gfx.compositor.CreateScalarKeyFrameAnimation()?;
-        fade.InsertKeyFrame(0.0, 0.50)?;
-        fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &gfx.ease()?)?;
-        fade.SetDuration(span(MONTH_FADE_MS))?;
-        self.content.StartAnimation(h!("Opacity"), &fade)
+    /// The month shown changed from `from`: the new days come in from
+    /// its side (the right for a later month) on the back page while the
+    /// old ones slide the other way and fade, then the pages swap.
+    fn slide_month(&mut self, gfx: &Gfx, from: (i32, u32)) -> Result<()> {
+        let later = (self.view_year, self.view_month) > from;
+        self.front = 1 - self.front;
+        self.redraw(gfx)?;
+        for (visual, _) in &self.pages {
+            visual.StopAnimation(h!("Scale"))?;
+            visual.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+        }
+        let c = &gfx.compositor;
+        let ease = gfx.ease()?;
+        let d = (MONTH_SLIDE * self.s).round() * if later { 1.0 } else { -1.0 };
+        let (incoming, outgoing) = (&self.pages[self.front].0, &self.pages[1 - self.front].0);
+        let enter = c.CreateVector3KeyFrameAnimation()?;
+        enter.InsertKeyFrame(0.0, v3(d, 0.0))?;
+        enter.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, 0.0), &ease)?;
+        enter.SetDuration(span(MONTH_IN_MS))?;
+        incoming.StartAnimation(h!("Offset"), &enter)?;
+        let show = c.CreateScalarKeyFrameAnimation()?;
+        show.InsertKeyFrame(0.0, 0.0)?;
+        show.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
+        show.SetDuration(span(MONTH_IN_MS))?;
+        incoming.StartAnimation(h!("Opacity"), &show)?;
+        let leave = c.CreateVector3KeyFrameAnimation()?;
+        leave.InsertExpressionKeyFrame(0.0, h!("this.StartingValue"))?;
+        leave.InsertKeyFrameWithEasingFunction(1.0, v3(-d, 0.0), &ease)?;
+        leave.SetDuration(span(MONTH_OUT_MS))?;
+        outgoing.StartAnimation(h!("Offset"), &leave)?;
+        let hide = c.CreateScalarKeyFrameAnimation()?;
+        hide.InsertExpressionKeyFrame(0.0, h!("this.StartingValue"))?;
+        hide.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+        hide.SetDuration(span(MONTH_OUT_MS))?;
+        outgoing.StartAnimation(h!("Opacity"), &hide)
     }
 
-    fn redraw(&self, gfx: &Gfx) -> Result<()> {
+    /// Zooms out to the months or years, or back in: the new view grows
+    /// from small (zooming in) or settles from large (zooming out) as the
+    /// old one goes the other way and fades.
+    fn zoom_to(&mut self, gfx: &Gfx, zoom: Zoom) -> Result<()> {
+        let inward = (zoom as u8) < (self.zoom as u8);
+        self.zoom = zoom;
+        self.rebuild_grid_and_layout(gfx)?;
+        self.front = 1 - self.front;
+        self.redraw(gfx)?;
+        // The title's width changed with it.
+        if let Some((x_px, y_px)) = self.pointer {
+            let (x, y) = self.to_dips(x_px, y_px);
+            self.set_hovered(self.layout.hit_at(x, y, self.zoom, self.title_w))?;
+        }
+        let c = &gfx.compositor;
+        let ease = gfx.ease()?;
+        let scale = |v: f32| Vector3 { X: v, Y: v, Z: 1.0 };
+        let (from, to) = if inward { (0.86, 1.12) } else { (1.12, 0.86) };
+        let area = page_area(&self.layout);
+        let centre = v3((area.2 * self.s / 2.0).round(), (area.3 * self.s / 2.0).round());
+        let (incoming, outgoing) = (&self.pages[self.front].0, &self.pages[1 - self.front].0);
+        for v in [incoming, outgoing] {
+            v.StopAnimation(h!("Offset"))?;
+            v.SetOffset(v3(0.0, 0.0))?;
+            v.SetCenterPoint(centre)?;
+        }
+        let grow = c.CreateVector3KeyFrameAnimation()?;
+        grow.InsertKeyFrame(0.0, scale(from))?;
+        grow.InsertKeyFrameWithEasingFunction(1.0, scale(1.0), &ease)?;
+        grow.SetDuration(span(MONTH_IN_MS))?;
+        incoming.StartAnimation(h!("Scale"), &grow)?;
+        let show = c.CreateScalarKeyFrameAnimation()?;
+        show.InsertKeyFrame(0.0, 0.0)?;
+        show.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
+        show.SetDuration(span(MONTH_IN_MS))?;
+        incoming.StartAnimation(h!("Opacity"), &show)?;
+        let shrink = c.CreateVector3KeyFrameAnimation()?;
+        shrink.InsertExpressionKeyFrame(0.0, h!("this.StartingValue"))?;
+        shrink.InsertKeyFrameWithEasingFunction(1.0, scale(to), &ease)?;
+        shrink.SetDuration(span(MONTH_OUT_MS))?;
+        outgoing.StartAnimation(h!("Scale"), &shrink)?;
+        let hide = c.CreateScalarKeyFrameAnimation()?;
+        hide.InsertExpressionKeyFrame(0.0, h!("this.StartingValue"))?;
+        hide.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+        hide.SetDuration(span(MONTH_OUT_MS))?;
+        outgoing.StartAnimation(h!("Opacity"), &hide)
+    }
+
+    /// The front page: the month's days, or the months or years to pick
+    /// from, drawn into it, the clip and pages sized to their area.
+    fn draw_days(&mut self, gfx: &Gfx) -> Result<()> {
+        let s = self.s;
+        let area = page_area(&self.layout);
+        let (ox, oy) = ((area.0 * s).round(), (area.1 * s).round());
+        let (w, h) = ((area.2 * s).ceil(), (area.3 * s).ceil());
+        self.days.SetOffset(v3(ox, oy))?;
+        self.days.SetSize(v2(w, h))?;
+        let (visual, surface) = &mut self.pages[self.front];
+        if surface.Size()?.Width != w || surface.Size()?.Height != h {
+            *surface = gfx.surface(w, h)?;
+            visual.SetBrush(&gfx.compositor.CreateSurfaceBrushWithSurface(&*surface)?)?;
+            visual.SetSize(v2(w, h))?;
+        }
+        let surface = surface.clone();
+        let (ox, oy) = (ox / s, oy / s);
+        if self.zoom != Zoom::Days {
+            return self.draw_picks(gfx, &surface, (ox, oy));
+        }
+        let f = &self.formats;
+        let layout = &self.layout;
+        let lang = self.lang;
+        let muted = self.text.with_alpha(0.75);
+        let week_hdr = f.text(gfx, week_column_header(lang), &f.weekday, WEEKDAY_H, false)?;
+        let weekday_blocks: Vec<TextBlock> = weekday_headers(lang)
+            .iter()
+            .map(|label| f.text(gfx, label, &f.weekday, WEEKDAY_H, false))
+            .collect::<Result<_>>()?;
+        let week_num_blocks: Vec<TextBlock> = self
+            .weeks
+            .iter()
+            .map(|w| f.text(gfx, &w.to_string(), &f.week_num, DAY_ROW_H, true))
+            .collect::<Result<_>>()?;
+        let day_blocks: Vec<TextBlock> = self
+            .cells
+            .iter()
+            .map(|cell| {
+                let fmt = if cell.is_today && cell.in_month { &f.day_today } else { &f.day_normal };
+                f.text(gfx, &cell.date.day.to_string(), fmt, DAY_ROW_H, true)
+            })
+            .collect::<Result<_>>()?;
+        let at = |r: Rect| (r.0 - ox, r.1 - oy, r.2, r.3);
+        gfx.draw(&surface, s, |ctx| {
+            // Weekday header row + week column header.
+            let (wx, wy, _, _) = at((layout.week_col_x, layout.weekday_y, WEEK_COL_W, WEEKDAY_H));
+            gfx::draw_text(ctx, &week_hdr, wx + (WEEK_COL_W - week_hdr.width) / 2.0, wy, WEEK_NUM_COLOR)?;
+            for (col, block) in weekday_blocks.iter().enumerate() {
+                let x = layout.grid_x + col as f32 * layout.day_col_w + (layout.day_col_w - block.width) / 2.0;
+                gfx::draw_text(ctx, block, x - ox, wy, muted)?;
+            }
+            let hdr_sep_y = (layout.grid_y - 2.0).round() + 0.5 - oy;
+            let card = layout.calendar_card;
+            draw_line(ctx, card.0 + CAL_PAD_X - ox, hdr_sep_y, card.0 + card.2 - CAL_PAD_X - ox, hdr_sep_y, 1.0, Color::rgba(255, 255, 255, 14))?;
+            let sep_x = layout.week_sep_x.round() + 0.5 - ox;
+            let bottom = layout.grid_y + DAY_ROWS as f32 * DAY_ROW_H - 2.0 - oy;
+            draw_line(ctx, sep_x, wy + 2.0, sep_x, bottom, 1.0, Color::rgba(255, 255, 255, 14))?;
+            // ISO week numbers, on the days' line.
+            for (row, block) in week_num_blocks.iter().enumerate() {
+                let cell = at((layout.week_col_x, layout.grid_y + row as f32 * DAY_ROW_H, WEEK_COL_W, DAY_ROW_H));
+                let (x, y) = ink_centred(block, cell);
+                gfx::draw_text(ctx, block, x, y, WEEK_NUM_COLOR)?;
+            }
+            // 6x7 day grid.
+            for ((cell, &rect), block) in self.cells.iter().zip(&layout.day_cells).zip(&day_blocks) {
+                let circle = at(day_circle_rect(rect));
+                let is_selected = self.selected == Some(cell.date) && !cell.is_today;
+                if cell.is_today && cell.in_month {
+                    draw_circle(ctx, circle, TODAY_BLUE, Some(TODAY_BLUE_RIM))?;
+                } else if cell.is_today {
+                    draw_circle(ctx, circle, Color::rgba(0, 0, 0, 0), Some(TODAY_BLUE_RIM))?;
+                } else if is_selected {
+                    draw_circle(ctx, circle, SELECTED_FILL, Some(SELECTED_RING))?;
+                }
+                let fg = if cell.is_today && cell.in_month {
+                    Color::rgba(255, 255, 255, 255)
+                } else if cell.in_month {
+                    DAY_CURRENT
+                } else {
+                    DAY_ADJACENT
+                };
+                let (x, y) = ink_centred(block, circle);
+                gfx::draw_text(ctx, block, x, y, fg)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The twelve months of the year shown, or twelve years around its
+    /// decade, to pick from.
+    fn draw_picks(&self, gfx: &Gfx, surface: &CompositionDrawingSurface, (ox, oy): (f32, f32)) -> Result<()> {
+        let f = &self.formats;
+        let today = self.data.today;
+        let first = decade_start(self.view_year);
+        let picks: Vec<(String, bool, bool, bool)> = (0..12)
+            .map(|i| match self.zoom {
+                Zoom::Months => {
+                    let m = i as u32 + 1;
+                    let label = month_name(m, self.lang).to_string();
+                    (label, true, self.view_year == today.year && m == today.month, m == self.view_month)
+                }
+                _ => {
+                    let y = first + i;
+                    (y.to_string(), (1..=10).contains(&i), y == today.year, y == self.view_year)
+                }
+            })
+            .collect();
+        let blocks = picks
+            .iter()
+            .map(|(label, ..)| f.text(gfx, label, &f.day_normal, DAY_ROW_H, true))
+            .collect::<Result<Vec<_>>>()?;
+        let cells = pick_cells(&self.layout);
+        gfx.draw(surface, self.s, |ctx| {
+            for ((cell, (_, inside, today, shown)), block) in cells.iter().zip(&picks).zip(&blocks) {
+                let r = (cell.0 - ox, cell.1 - oy, cell.2, cell.3);
+                if *today {
+                    gfx::fill_rounded(ctx, d2d_rect(r), PICK_H / 2.0, TODAY_BLUE)?;
+                } else if *shown {
+                    gfx::fill_rounded(ctx, d2d_rect(r), PICK_H / 2.0, SELECTED_FILL)?;
+                    gfx::stroke_rounded(ctx, gfx::rect(r.0 + 0.5, r.1 + 0.5, r.2 - 1.0, r.3 - 1.0), PICK_H / 2.0 - 0.5, 1.0, SELECTED_RING)?;
+                }
+                let color = match (*today, *inside) {
+                    (true, _) => Color::rgba(255, 255, 255, 255),
+                    (false, true) => DAY_CURRENT,
+                    (false, false) => DAY_ADJACENT,
+                };
+                let (x, y) = ink_centred(block, r);
+                gfx::draw_text(ctx, block, x, y, color)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn redraw(&mut self, gfx: &Gfx) -> Result<()> {
+        self.draw_days(gfx)?;
         let s = self.s;
         let lang = self.lang;
         let text = self.text;
@@ -2018,7 +2424,7 @@ impl CalendarPanel {
             .map(|r| f.trimmed(gfx, self.data.timezone_label.trim(), &f.hero_tz, r.2, HERO_TZ_H, false))
             .transpose()?;
 
-        let month_title_s = format_month_year(self.view_year, self.view_month, lang);
+        let month_title_s = zoom_title(self.zoom, self.view_year, self.view_month, lang);
         let month_title = f.trimmed(
             gfx,
             &month_title_s,
@@ -2027,33 +2433,12 @@ impl CalendarPanel {
             CAL_HDR_H,
             false,
         )?;
+        self.title_w = month_title.width;
+        let layout = &self.layout;
         let today_pill_block = layout
             .today_pill
             .map(|r| f.text(gfx, today_button_label(lang), &f.today_pill, r.3, false))
             .transpose()?;
-
-        let week_hdr = f.text(gfx, week_column_header(lang), &f.weekday, WEEKDAY_H, false)?;
-        let weekday_blocks: Vec<TextBlock> = weekday_headers(lang)
-            .iter()
-            .map(|label| f.text(gfx, label, &f.weekday, WEEKDAY_H, false))
-            .collect::<Result<_>>()?;
-        let week_num_blocks: Vec<TextBlock> = self
-            .weeks
-            .iter()
-            .map(|w| f.text(gfx, &w.to_string(), &f.week_num, DAY_ROW_H, true))
-            .collect::<Result<_>>()?;
-        let day_blocks: Vec<TextBlock> = self
-            .cells
-            .iter()
-            .map(|cell| {
-                let fmt = if cell.is_today && cell.in_month {
-                    &f.day_today
-                } else {
-                    &f.day_normal
-                };
-                f.text(gfx, &cell.date.day.to_string(), fmt, DAY_ROW_H, true)
-            })
-            .collect::<Result<_>>()?;
 
         let wc_title_block = layout
             .world_clocks_title
@@ -2128,76 +2513,6 @@ impl CalendarPanel {
                     Color::rgba(255, 255, 255, 22),
                 )?;
                 draw_chevron(ctx, btn, dir, text)?;
-            }
-
-            // Weekday header row + week column header.
-            gfx::draw_text(
-                ctx,
-                &week_hdr,
-                layout.week_col_x + (WEEK_COL_W - week_hdr.width) / 2.0,
-                layout.weekday_y,
-                WEEK_NUM_COLOR,
-            )?;
-            for (col, block) in weekday_blocks.iter().enumerate() {
-                let x = layout.grid_x + col as f32 * layout.day_col_w
-                    + (layout.day_col_w - block.width) / 2.0;
-                gfx::draw_text(ctx, block, x, layout.weekday_y, muted)?;
-            }
-
-            let hdr_sep_y = (layout.grid_y - 2.0).round() + 0.5;
-            draw_line(
-                ctx,
-                layout.calendar_card.0 + CAL_PAD_X,
-                hdr_sep_y,
-                layout.calendar_card.0 + layout.calendar_card.2 - CAL_PAD_X,
-                hdr_sep_y,
-                1.0,
-                Color::rgba(255, 255, 255, 14),
-            )?;
-            let sep_x = layout.week_sep_x.round() + 0.5;
-            draw_line(
-                ctx,
-                sep_x,
-                layout.weekday_y + 2.0,
-                sep_x,
-                layout.grid_y + DAY_ROWS as f32 * DAY_ROW_H - 2.0,
-                1.0,
-                Color::rgba(255, 255, 255, 14),
-            )?;
-
-            // ISO week numbers.
-            for (row, block) in week_num_blocks.iter().enumerate() {
-                let x = layout.week_col_x + (WEEK_COL_W - block.width) / 2.0;
-                let y = layout.grid_y + row as f32 * DAY_ROW_H;
-                gfx::draw_text(ctx, block, x, y, WEEK_NUM_COLOR)?;
-            }
-
-            // 6x7 day grid.
-            for ((cell, &rect), block) in self
-                .cells
-                .iter()
-                .zip(&layout.day_cells)
-                .zip(&day_blocks)
-            {
-                let circle = day_circle_rect(rect);
-                let is_selected = self.selected == Some(cell.date) && !cell.is_today;
-                if cell.is_today && cell.in_month {
-                    draw_circle(ctx, circle, TODAY_BLUE, Some(TODAY_BLUE_RIM))?;
-                } else if cell.is_today {
-                    draw_circle(ctx, circle, Color::rgba(0, 0, 0, 0), Some(TODAY_BLUE_RIM))?;
-                } else if is_selected {
-                    draw_circle(ctx, circle, SELECTED_FILL, Some(SELECTED_RING))?;
-                }
-
-                let fg = if cell.is_today && cell.in_month {
-                    Color::rgba(255, 255, 255, 255)
-                } else if cell.in_month {
-                    DAY_CURRENT
-                } else {
-                    DAY_ADJACENT
-                };
-                let tx = rect.0 + (rect.2 - block.width) / 2.0;
-                gfx::draw_text(ctx, block, tx, rect.1, fg)?;
             }
 
             // 3. Optional World Clocks card.
@@ -2489,6 +2804,43 @@ mod tests {
         assert_eq!(iso_week_number(Date { year: 2026, month: 12, day: 31 }), 53);
         assert_eq!(iso_week_number(Date { year: 2027, month: 1, day: 3 }), 53);
         assert_eq!(iso_week_number(Date { year: 2027, month: 1, day: 4 }), 1);
+    }
+
+    #[test]
+    fn zooming_out_shows_the_year_then_its_decade() {
+        assert_eq!(decade_start(2026), 2019);
+        assert_eq!(decade_start(2020), 2019);
+        assert_eq!(decade_start(2019), 2009);
+        assert_eq!(zoom_title(Zoom::Months, 2026, 12, Lang::Fr), "2026");
+        assert_eq!(zoom_title(Zoom::Years, 2026, 12, Lang::Fr), "2020 – 2029");
+        let l = compute_layout(true, true, 0, Lang::Fr);
+        let cells = pick_cells(&l);
+        let area = page_area(&l);
+        for (i, c) in cells.iter().enumerate() {
+            assert!(c.0 >= area.0 && c.0 + c.2 <= area.0 + area.2 + 0.01 && c.1 >= area.1 && c.1 + c.3 <= area.1 + area.3 + 0.01, "{i}");
+            let centre = (c.0 + c.2 / 2.0, c.1 + c.3 / 2.0);
+            assert_eq!(l.hit_at(centre.0, centre.1, Zoom::Months, 80.0), Some(Hit::Pick(i)));
+            assert!(matches!(l.hit_at(centre.0, centre.1, Zoom::Days, 80.0), Some(Hit::Day(_)) | None));
+        }
+        let t = l.cal_title;
+        assert_eq!(l.hit_at(t.0 + 10.0, t.1 + 10.0, Zoom::Days, 80.0), Some(Hit::Title));
+        assert_eq!(l.hit_at(t.0 + 10.0, t.1 + 10.0, Zoom::Years, 80.0), None);
+        assert_eq!(l.hit_at(t.0 + 120.0, t.1 + 10.0, Zoom::Days, 80.0), None);
+    }
+
+    #[test]
+    fn time_zones_have_their_names_for_people() {
+        // Only where Windows ships ICU (1903 and later).
+        if let Some(fr) = zone_name("Romance Standard Time", false, "fr-FR") {
+            assert!(fr.contains("Europe centrale"), "{fr}");
+            let summer = zone_name("Romance Standard Time", true, "fr-FR").unwrap();
+            assert!(summer.contains("été"), "{summer}");
+            let en = zone_name("Pacific Standard Time", false, "en-US").unwrap();
+            assert_eq!(en, "Pacific Standard Time");
+            let en = zone_name("Romance Standard Time", false, "en-US").unwrap();
+            assert!(en.contains("Central European"), "{en}");
+        }
+        assert_eq!(zone_name("No Such Zone", false, "fr-FR"), None);
     }
 
     #[test]

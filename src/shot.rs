@@ -8,7 +8,8 @@
 //! checks the icon keeper on the real desktop, for five seconds.
 //! Steps: `text:<typed>`, `key:[ctrl+][shift+]<name>`, `press:x,y`,
 //! `drag:x,y`, `release:x,y`, `move:x,y` (DIPs in the panel), `wheel:<n>`,
-//! `wait:<ms>` and `save:<file.bmp>`. `TASKLESS_PREVIEW_LANG=en` for
+//! `wait:<ms>`, `save:<file.bmp>` and `snap:<file.bmp>` (at once, with
+//! `TASKLESS_SHOT_SLOW=<speed>` to catch an animation midway). `TASKLESS_PREVIEW_LANG=en` for
 //! English.
 
 use crate::config::{Color, Config};
@@ -242,6 +243,11 @@ pub fn run(args: &[String]) -> Result<()> {
         _ => return Err(Error::new(E_INVALIDARG, "start, settings, hardware, or calendar")),
     };
     pump(600);
+    // `TASKLESS_SHOT_SLOW=<speed>`: animations played that fast, to see
+    // them midway with `snap`.
+    if let Some(speed) = std::env::var("TASKLESS_SHOT_SLOW").ok().and_then(|v| v.parse().ok()) {
+        gfx.set_animation_speed(speed)?;
+    }
     for step in &args[1..] {
         let (verb, value) = step.split_once(':').unwrap_or((step, ""));
         let pair = || -> (f32, f32) {
@@ -250,8 +256,11 @@ pub fn run(args: &[String]) -> Result<()> {
         };
         match verb {
             "wait" => pump(value.parse().unwrap_or(300)),
-            "save" => {
-                pump(350);
+            "save" | "snap" => {
+                // `snap`: at once, to catch an animation midway.
+                if verb == "save" {
+                    pump(350);
+                }
                 let hwnd = match &panel {
                     Panel::Start(p) => p.hwnd,
                     Panel::Settings(p) => p.hwnd,

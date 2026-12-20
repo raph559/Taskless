@@ -77,7 +77,7 @@ Choose which readings appear under **Top bar → Stats**. Clicking **CPU**, **GP
 Click the **clock** on the right side of the top bar to open a frosted-glass **Clock and calendar** panel.
 
 - **Live clock and date**: Displays the local time (honoring `topbar.time_format`), localized full date and timezone label.
-- **Monthly calendar**: Navigate months with the previous/next buttons, mouse wheel or keyboard (**Left** / **Right** / **PageUp** / **PageDown**). Press **Home**, **T** or click **Today** (**Aujourd’hui**) to jump back to the current month. Subtle ISO week numbers run along the left margin, and the week starts on **Monday in French** and **Sunday in English**.
+- **Monthly calendar**: Navigate months with the previous/next buttons, mouse wheel or keyboard (**Left** / **Right** / **PageUp** / **PageDown**). Press **Home**, **T** or click **Today** (**Aujourd’hui**) to jump back to the current month. Click the month's name to pick a month of its year, and the year to pick one of its decade. **Escape** goes back to the days. The month's days slide in from the side they come from. Subtle ISO week numbers run along the left margin, and the week starts on **Monday in French** and **Sunday in English**.
 - **World Clocks**: Add cities or Windows timezone names under `[topbar] world_clocks` in `config.toml` (for example `["New York", "London", "Tokyo"]`) to show DST-aware local times with relative day and hour offsets.
 - **Quick actions**: Footer buttons open Windows **Notifications** (**Win+N**) and **Date & time** settings.
 
@@ -255,7 +255,7 @@ Dans la barre du haut, cliquez sur **CPU**, **GPU**, **VRAM**, **RAM** ou le dé
 Cliquez sur l’heure dans la barre du haut pour ouvrir le panneau **Horloge et calendrier** en verre dépoli.
 
 - **Heure et date en direct** : heure locale tabulaire, date complète en français et fuseau horaire.
-- **Calendrier mensuel** : navigation par boutons, molette ou clavier (**Gauche / Droite / Page précédente / Page suivante**), bouton **Aujourd’hui** (ou touche **Début** / **T**), numéros de semaine ISO discrets et semaine commençant le **lundi** en français (**dimanche** en anglais).
+- **Calendrier mensuel** : navigation par boutons, molette ou clavier (**Gauche / Droite / Page précédente / Page suivante**), bouton **Aujourd’hui** (ou touche **Début** / **T**), clic sur le nom du mois pour choisir un mois de l’année, puis sur l’année pour choisir une année de la décennie (**Échap** revient aux jours), numéros de semaine ISO discrets et semaine commençant le **lundi** en français (**dimanche** en anglais).
 - **Horloges mondiales** : configurez `[topbar] world_clocks` dans `config.toml` (par exemple `["New York", "Londres", "Tokyo"]`) pour afficher l’heure locale tenant compte de l’heure d’été et l’écart relatif.
 - **Raccourcis rapides** : accès direct au centre de **Notifications** (**Win+N**) et aux paramètres **Date et heure** de Windows.
 
