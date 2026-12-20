@@ -13,6 +13,7 @@
 use crate::config::{Color, Config};
 use crate::format::Lang;
 use crate::gfx::{self, Edge, Gfx, Glass, v2, v3};
+use crate::motion::Motion;
 use crate::search::field::{Edit, Field};
 use crate::settings_model::{
     self as model, CARD_PAD, CARD_W, CARD_X, CHIP_GAP, CHIP_H, CHIP_W, CHIPS_LABEL_H,
@@ -66,6 +67,13 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// "Reset all" waits this long for the confirming click.
 const TIMER_CONFIRM: usize = 1;
 const CONFIRM_MS: u32 = 4000;
+/// Outgoing page and title visuals are dropped once their slide-out finishes.
+const TIMER_PAGE_GONE: usize = 2;
+const PAGE_OUT_MS: i64 = 150;
+const PAGE_IN_MS: i64 = 240;
+const PAGE_OUT_SHIFT: f32 = 14.0;
+const PAGE_IN_SHIFT: f32 = 22.0;
+const TITLE_SHIFT: f32 = 10.0;
 
 /// A rectangle in DIPs: left, top, width, height.
 type Rect = (f32, f32, f32, f32);
@@ -225,6 +233,8 @@ pub struct Settings {
     screens: screens::Screens,
     /// The search: while it holds text the page shows what it finds.
     search: Field,
+    /// Whether the page currently shown is search results rather than a section.
+    in_search: bool,
     /// The search has the keyboard's focus (its caret shows).
     searching: bool,
     search_surface: Option<CompositionDrawingSurface>,
@@ -251,7 +261,12 @@ pub struct Settings {
     /// The hover highlight over the page (in the scrolled content).
     page_hover: Option<ShapeVisual>,
     sidebar: Option<CompositionDrawingSurface>,
+    header_clip: Option<ContainerVisual>,
     header: Option<SpriteVisual>,
+    leaving_headers: Vec<SpriteVisual>,
+    pane: Option<ContainerVisual>,
+    page_box: Option<ContainerVisual>,
+    leaving_pages: Vec<ContainerVisual>,
     scroller: Option<ContainerVisual>,
     /// The picture under a setting (Alt+Tab's style): where it goes, and
     /// the value it shows.
@@ -410,6 +425,7 @@ impl Settings {
             page: model::page(&[], 0, &|_| (0.0, 0.0)),
             screens: screens::Screens::default(),
             search: Field::default(),
+            in_search: false,
             searching: false,
             search_surface: None,
             listed: Vec::new(),
@@ -428,7 +444,12 @@ impl Settings {
             hot: None,
             page_hover: None,
             sidebar: None,
+            header_clip: None,
             header: None,
+            leaving_headers: Vec::new(),
+            pane: None,
+            page_box: None,
+            leaving_pages: Vec::new(),
             scroller: None,
             mockup: None,
             _glass: None,
@@ -486,9 +507,9 @@ impl Settings {
                 self.build(gfx)
             })
         } else if fallback_changed || (self.dragging.is_none() && self.matching() != self.listed) {
-            self.build_header(gfx).and_then(|_| self.refresh_page(gfx))
+            self.build_header(gfx, None).and_then(|_| self.refresh_page(gfx))
         } else if error_changed {
-            self.build_header(gfx).and_then(|_| self.apply_values(gfx, true))
+            self.build_header(gfx, None).and_then(|_| self.apply_values(gfx, true))
         } else {
             self.apply_values(gfx, true)
         };
@@ -501,8 +522,14 @@ impl Settings {
     fn build(&mut self, gfx: &Gfx) -> Result<()> {
         let s = self.scale;
         let c = &gfx.compositor;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PAGE_GONE);
+        }
+        self.leaving_headers.clear();
+        self.leaving_pages.clear();
         self.root.Children()?.RemoveAll()?;
         self.hover = None;
+        self.in_search = !self.search.text().trim().is_empty();
         let glass = Glass::new(gfx, 0.0, TINT, self.config.theme.glass_highlight, Edge::None)?;
         glass.set_bounds(0.0, 0.0, (WIN_W * s).round(), (WIN_H * s).round())?;
         self.root.Children()?.InsertAtTop(&glass.frame)?;
@@ -530,7 +557,7 @@ impl Settings {
         gfx.implicit(&highlight.cast()?, &["Offset"], 200)?;
         self.side_highlight = Some(highlight);
 
-        if !self.search.text().is_empty() {
+        if self.in_search {
             self.show_side_highlight(false)?;
         }
 
@@ -545,19 +572,35 @@ impl Settings {
         self.search_surface = Some(field);
         self.draw_search(gfx)?;
 
+        let header_clip = c.CreateContainerVisual()?;
+        header_clip.SetOffset(v3((SIDEBAR_W * s).round(), 0.0))?;
+        header_clip.SetSize(v2(((CLOSE_BUTTON.0 - SIDEBAR_W - 4.0) * s).round(), (HEADER_H * s).round()))?;
+        header_clip.SetClip(&c.CreateInsetClip()?)?;
+        self.root.Children()?.InsertAtTop(&header_clip)?;
+        self.header_clip = Some(header_clip);
+
+        // Close button stays fixed while section titles animate beside it.
+        let close_glyph = gfx.layout("\u{E8BB}", &self.formats.close, CLOSE_BUTTON.3)?;
+        let close_surface = gfx.surface((CLOSE_BUTTON.2 * s).round(), (CLOSE_BUTTON.3 * s).round())?;
+        let close_color = self.config.theme.text.with_alpha(0.8);
+        gfx.draw(&close_surface, s, |ctx| {
+            gfx::draw_text(ctx, &close_glyph, (CLOSE_BUTTON.2 - close_glyph.width) / 2.0, 0.0, close_color)
+        })?;
+        let close_sprite = gfx.sprite(&close_surface)?;
+        close_sprite.SetOffset(v3((CLOSE_BUTTON.0 * s).round(), (CLOSE_BUTTON.1 * s).round()))?;
+        self.root.Children()?.InsertAtTop(&close_sprite)?;
+
         let pane = c.CreateContainerVisual()?;
         pane.SetOffset(v3((SIDEBAR_W * s).round(), (HEADER_H * s).round()))?;
         pane.SetSize(v2((PANE_W * s).round(), ((WIN_H - HEADER_H) * s).round()))?;
         pane.SetClip(&c.CreateInsetClip()?)?;
         self.root.Children()?.InsertAtTop(&pane)?;
-        let scroller = c.CreateContainerVisual()?;
-        scroller.SetSize(v2((PANE_W * s).round(), ((WIN_H - HEADER_H) * s).round()))?;
-        pane.Children()?.InsertAtTop(&scroller)?;
-        gfx.implicit(&scroller.cast()?, &["Offset"], 160)?;
-        self.scroller = Some(scroller);
+        self.pane = Some(pane);
+        self.page_box = None;
+        self.scroller = None;
         self.header = None;
-        self.build_header(gfx)?;
-        self.build_page(gfx)
+        self.build_header(gfx, None)?;
+        self.build_page(gfx, None)
     }
 
     fn side_rect(&self, section: Section) -> Rect {
@@ -619,10 +662,13 @@ impl Settings {
 
     /// The search changed: show what it finds, from the top.
     fn searched(&mut self, gfx: &Gfx) -> Result<()> {
-        self.show_side_highlight(self.search.text().is_empty())?;
+        let now_search = !self.search.text().trim().is_empty();
+        let dir = search_direction(self.in_search, now_search);
+        self.in_search = now_search;
+        self.show_side_highlight(!now_search)?;
         self.draw_search(gfx)?;
-        self.build_header(gfx)?;
-        self.build_page(gfx)?;
+        self.build_header(gfx, dir)?;
+        self.build_page(gfx, dir)?;
         self.update_hover()
     }
 
@@ -681,9 +727,11 @@ impl Settings {
         })
     }
 
-    /// The section's title, the close button and, if the file has an
-    /// error, a line saying so.
-    fn build_header(&mut self, gfx: &Gfx) -> Result<()> {
+    /// The section's title and, if the file has an error, a line saying so.
+    fn build_header(&mut self, gfx: &Gfx, transition: Option<f32>) -> Result<()> {
+        let Some(header_clip) = self.header_clip.clone() else {
+            return Ok(());
+        };
         let s = self.scale;
         let f = &self.formats;
         let fr = self.lang == Lang::Fr;
@@ -693,7 +741,6 @@ impl Settings {
             (false, false) => "Results",
         };
         let title = gfx.layout(title, &f.title, 28.0)?;
-        let close = gfx.layout("\u{E8BB}", &f.close, CLOSE_BUTTON.3)?;
         let error = match &self.error {
             Some(_) => Some(gfx.layout(
                 if fr {
@@ -707,24 +754,33 @@ impl Settings {
             None => None,
         };
         let text = self.config.theme.text;
-        let surface = gfx.surface((PANE_W * s).round(), (HEADER_H * s).round())?;
+        let w = CLOSE_BUTTON.0 - SIDEBAR_W - 4.0;
+        let surface = gfx.surface((w * s).round(), (HEADER_H * s).round())?;
         gfx.draw(&surface, s, |ctx| {
             let y = if error.is_some() { 6.0 } else { 15.0 };
             gfx::draw_text(ctx, &title, CARD_X + 4.0, y, text)?;
             if let Some(e) = &error {
                 gfx::draw_text(ctx, e, CARD_X + 4.0, 35.0, ERROR_TEXT)?;
             }
-            let (x, y, w, _) = CLOSE_BUTTON;
-            let x = x - SIDEBAR_W + (w - close.width) / 2.0;
-            gfx::draw_text(ctx, &close, x, y, text.with_alpha(0.8))?;
             Ok(())
         })?;
         let sprite = gfx.sprite(&surface)?;
-        sprite.SetOffset(v3((SIDEBAR_W * s).round(), 0.0))?;
-        if let Some(old) = self.header.take() {
-            self.root.Children()?.Remove(&old)?;
+        sprite.SetOffset(v3(0.0, 0.0))?;
+        let children = header_clip.Children()?;
+        if let Some(dir) = transition {
+            if let Some(old) = self.header.take() {
+                slide_fade_out(gfx, &old.cast()?, -dir * TITLE_SHIFT * s)?;
+                self.leaving_headers.push(old);
+            }
+            children.InsertAtTop(&sprite)?;
+            slide_fade_in(gfx, &sprite.cast()?, dir * TITLE_SHIFT * s)?;
+            self.arm_page_cleanup();
+        } else {
+            if let Some(old) = self.header.take() {
+                children.Remove(&old)?;
+            }
+            children.InsertAtTop(&sprite)?;
         }
-        self.root.Children()?.InsertAtTop(&sprite)?;
         self.header = Some(sprite);
         Ok(())
     }
@@ -740,11 +796,70 @@ impl Settings {
         }
     }
 
-    fn build_page(&mut self, gfx: &Gfx) -> Result<()> {
+    fn build_page(&mut self, gfx: &Gfx, transition: Option<f32>) -> Result<()> {
         self.listed = self.matching();
         self.screens = screens::Screens::read(self.has_screens(), self.lang);
         self.scroll = 0.0;
-        self.refresh_page(gfx)
+        let Some(pane) = self.pane.clone() else {
+            return Err(Error::from(E_FAIL));
+        };
+        let s = self.scale;
+        if let Some(dir) = transition {
+            if let Some(v) = &self.page_hover {
+                let _ = v.SetOpacity(0.0);
+            }
+            if let Some(old) = self.page_box.take() {
+                slide_fade_out(gfx, &old.cast()?, -dir * PAGE_OUT_SHIFT * s)?;
+                self.leaving_pages.push(old);
+            }
+            let (page_box, scroller) = make_page_box(gfx, s)?;
+            pane.Children()?.InsertAtTop(&page_box)?;
+            self.page_box = Some(page_box.clone());
+            self.scroller = Some(scroller);
+            self.refresh_page(gfx)?;
+            slide_fade_in(gfx, &page_box.cast()?, dir * PAGE_IN_SHIFT * s)?;
+            self.arm_page_cleanup();
+            Ok(())
+        } else {
+            if self.page_box.is_none() {
+                let (page_box, scroller) = make_page_box(gfx, s)?;
+                pane.Children()?.InsertAtTop(&page_box)?;
+                self.page_box = Some(page_box);
+                self.scroller = Some(scroller);
+            }
+            self.refresh_page(gfx)
+        }
+    }
+
+    fn arm_page_cleanup(&self) {
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TIMER_PAGE_GONE,
+                Motion::Panels.wait(PAGE_IN_MS as u64) + 40,
+                None,
+            );
+        }
+    }
+
+    fn clear_leaving(&mut self) -> Result<()> {
+        if let Some(pane) = &self.pane {
+            let children = pane.Children()?;
+            for v in self.leaving_pages.drain(..) {
+                let _ = children.Remove(&v);
+            }
+        } else {
+            self.leaving_pages.clear();
+        }
+        if let Some(header_clip) = &self.header_clip {
+            let children = header_clip.Children()?;
+            for v in self.leaving_headers.drain(..) {
+                let _ = children.Remove(&v);
+            }
+        } else {
+            self.leaving_headers.clear();
+        }
+        Ok(())
     }
 
     fn has_screens(&self) -> bool {
@@ -1296,11 +1411,17 @@ impl Settings {
     }
 
     fn show_section(&mut self, gfx: &Gfx, section: Section) -> Result<()> {
-        let results = !self.search.text().is_empty();
+        let results = self.in_search || !self.search.text().is_empty();
         if section == self.section && !results {
             return Ok(());
         }
+        let dir = if self.in_search {
+            -1.0
+        } else {
+            section_direction(self.section, section)
+        };
         self.section = section;
+        self.in_search = false;
         if results {
             self.search.clear();
             self.draw_search(gfx)?;
@@ -1310,8 +1431,8 @@ impl Settings {
             let r = snap(self.side_rect(section), self.scale);
             h.SetOffset(v3(r.0, r.1))?;
         }
-        self.build_header(gfx)?;
-        self.build_page(gfx)?;
+        self.build_header(gfx, Some(dir))?;
+        self.build_page(gfx, Some(dir))?;
         self.update_hover()
     }
 
@@ -1711,6 +1832,13 @@ impl Settings {
                     self.draw_sidebar(gfx)?;
                     (done, None)
                 }
+                WM_TIMER if wp.0 == TIMER_PAGE_GONE => {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_PAGE_GONE);
+                    }
+                    self.clear_leaving()?;
+                    (done, None)
+                }
                 WM_CAPTURECHANGED => {
                     self.search.dragging = false;
                     let action = self.release_slider();
@@ -1810,6 +1938,66 @@ impl Settings {
     }
 }
 
+/// Direction a settings page transition moves (`+1.0` enters from below when
+/// stepping down the sidebar, `-1.0` from above when stepping up).
+fn section_direction(from: Section, to: Section) -> f32 {
+    let index = |sec: Section| Section::ALL.iter().position(|x| *x == sec).unwrap_or(0);
+    if index(to) >= index(from) { 1.0 } else { -1.0 }
+}
+
+/// Only animate when crossing between a section page and search results;
+/// refining a search query updates in place without re-fading on each key.
+fn search_direction(was_search: bool, now_search: bool) -> Option<f32> {
+    match (was_search, now_search) {
+        (false, true) => Some(1.0),
+        (true, false) => Some(-1.0),
+        _ => None,
+    }
+}
+
+fn make_page_box(gfx: &Gfx, s: f32) -> Result<(ContainerVisual, ContainerVisual)> {
+    let c = &gfx.compositor;
+    let size = v2((PANE_W * s).round(), ((WIN_H - HEADER_H) * s).round());
+    let page_box = c.CreateContainerVisual()?;
+    page_box.SetOffset(v3(0.0, 0.0))?;
+    page_box.SetSize(size)?;
+    let scroller = c.CreateContainerVisual()?;
+    scroller.SetSize(size)?;
+    page_box.Children()?.InsertAtTop(&scroller)?;
+    gfx.implicit(&scroller.cast()?, &["Offset"], 160)?;
+    Ok((page_box, scroller))
+}
+
+fn slide_fade_in(gfx: &Gfx, visual: &Visual, from_y: f32) -> Result<()> {
+    let c = &gfx.compositor;
+    let ease = gfx.ease()?;
+    let span = Motion::Panels.span(PAGE_IN_MS);
+    let slide = c.CreateScalarKeyFrameAnimation()?;
+    slide.InsertKeyFrame(0.0, from_y)?;
+    slide.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+    slide.SetDuration(span)?;
+    let fade = c.CreateScalarKeyFrameAnimation()?;
+    fade.InsertKeyFrame(0.0, 0.0)?;
+    fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
+    fade.SetDuration(span)?;
+    visual.StartAnimation(h!("Offset.Y"), &slide)?;
+    visual.StartAnimation(h!("Opacity"), &fade)
+}
+
+fn slide_fade_out(gfx: &Gfx, visual: &Visual, to_y: f32) -> Result<()> {
+    let c = &gfx.compositor;
+    let ease = gfx.ease()?;
+    let span = Motion::Panels.span(PAGE_OUT_MS);
+    let slide = c.CreateScalarKeyFrameAnimation()?;
+    slide.InsertKeyFrameWithEasingFunction(1.0, to_y, &ease)?;
+    slide.SetDuration(span)?;
+    let fade = c.CreateScalarKeyFrameAnimation()?;
+    fade.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+    fade.SetDuration(span)?;
+    visual.StartAnimation(h!("Offset.Y"), &slide)?;
+    visual.StartAnimation(h!("Opacity"), &fade)
+}
+
 /// `WM_NCHITTEST` for the settings window, answered without the app (it
 /// also comes while the app is busy creating or moving the window): the
 /// header and the sidebar's top drag the window, the rest is client.
@@ -1886,5 +2074,17 @@ mod tests {
         assert_eq!(r, (13.0, 10.0, 50.0, 30.0));
         assert_eq!(r.0.fract(), 0.0);
         assert_eq!((r.0 + r.2).fract(), 0.0);
+    }
+
+    #[test]
+    fn page_transition_direction_follows_sidebar_and_search_mode() {
+        assert_eq!(section_direction(Section::General, Section::Dock), 1.0);
+        assert_eq!(section_direction(Section::General, Section::Look), 1.0);
+        assert_eq!(section_direction(Section::Look, Section::Animations), -1.0);
+        assert_eq!(section_direction(Section::Bar, Section::General), -1.0);
+        assert_eq!(search_direction(false, true), Some(1.0));
+        assert_eq!(search_direction(true, false), Some(-1.0));
+        assert_eq!(search_direction(true, true), None);
+        assert_eq!(search_direction(false, false), None);
     }
 }
