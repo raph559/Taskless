@@ -61,8 +61,14 @@ fn pump(ms: u64) {
     }
 }
 
-/// The window as the compositor draws it, over a plain dark blue.
+/// The window as the compositor draws it, over a plain dark blue, or
+/// `TASKLESS_SHOT_BG=r,g,b`.
 fn save(gfx: &Gfx, window: HWND, path: &str) -> Result<()> {
+    let bg: Vec<u32> = std::env::var("TASKLESS_SHOT_BG")
+        .ok()
+        .map(|v| v.split(',').filter_map(|c| c.trim().parse().ok()).collect())
+        .filter(|c: &Vec<u32>| c.len() == 3)
+        .unwrap_or_else(|| vec![40, 58, 92]);
     let item: GraphicsCaptureItem = unsafe {
         factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(window)?
     };
@@ -119,7 +125,7 @@ fn save(gfx: &Gfx, window: HWND, path: &str) -> Result<()> {
             for p in row.as_chunks::<4>().0 {
                 let under = 255 - p[3] as u32;
                 let over = |c: u8, b: u32| (c as u32 + b * under / 255).min(255) as u8;
-                out.extend_from_slice(&[over(p[0], 92), over(p[1], 58), over(p[2], 40), 255]);
+                out.extend_from_slice(&[over(p[0], bg[2]), over(p[1], bg[1]), over(p[2], bg[0]), 255]);
             }
         }
         context.Unmap(&staging, 0);
