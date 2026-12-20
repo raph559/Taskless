@@ -55,9 +55,20 @@ impl App {
         {
             previous = start.previous;
         }
+        if let Some(hw) = &self.hardware
+            && hw.hwnd == previous
+        {
+            previous = hw.previous;
+        }
+        if let Some(cal) = &self.calendar
+            && cal.hwnd == previous
+        {
+            previous = cal.previous;
+        }
         self.close_menu(false);
         self.close_control();
         self.close_hardware(false);
+        self.close_calendar(false);
         self.close_peek();
         self.close_start(false);
         if let Err(e) = self.open_search(previous) {

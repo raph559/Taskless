@@ -22,15 +22,10 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
 use windows::core::{Error, HSTRING, PCWSTR, w};
 
-#[allow(dead_code)]
 pub const REPO_OWNER: &str = "raph559";
-#[allow(dead_code)]
 pub const REPO_NAME: &str = "Taskless";
-#[allow(dead_code)]
 pub const LATEST_API_URL: &str = "https://api.github.com/repos/raph559/Taskless/releases/latest";
-#[allow(dead_code)]
 pub const RELEASES_PREFIX: &str = "https://github.com/raph559/Taskless/";
-#[allow(dead_code)]
 pub const AUTO_CHECK_COOLDOWN_SECS: u64 = 6 * 3600;
 
 const HTTP_TIMEOUT_MS: i32 = 8000;
@@ -44,7 +39,6 @@ const INSTALLER_SUFFIX: &str = "-x64.exe";
 
 /// Stable `major.minor.patch` semantic version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(dead_code)]
 pub struct Version {
     pub major: u32,
     pub minor: u32,
@@ -55,7 +49,6 @@ impl Version {
     /// Parses a stable `major.minor.patch` version string (with optional
     /// leading `v`/`V` and surrounding whitespace). Rejects prerelease or
     /// build metadata suffixes such as `-rc.1` or `-beta`.
-    #[allow(dead_code)]
     pub fn parse(s: &str) -> Option<Self> {
         let trimmed = s.trim();
         let body = trimmed
@@ -95,7 +88,6 @@ fn parse_component(part: &str) -> Option<u32> {
 
 /// Metadata for a newer stable GitHub release.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct ReleaseInfo {
     pub version: String,
     pub tag: String,
@@ -105,23 +97,72 @@ pub struct ReleaseInfo {
     pub summary: String,
 }
 
+impl ReleaseInfo {
+    /// Installer download URL when available, falling back to the release page.
+    pub fn download_url(&self) -> &str {
+        self.installer_url.as_deref().unwrap_or(&self.release_url)
+    }
+}
+
 /// Outcome of an update check.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum CheckResult {
     UpToDate { current: String },
     Available(ReleaseInfo),
     Error(String),
 }
 
+/// Current update checker UI state, shared by `App` and `Settings`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate { current: String },
+    Available(ReleaseInfo),
+    Error(String),
+}
+
+impl From<CheckResult> for UpdateStatus {
+    fn from(result: CheckResult) -> Self {
+        match result {
+            CheckResult::UpToDate { current } => Self::UpToDate { current },
+            CheckResult::Available(info) => Self::Available(info),
+            CheckResult::Error(msg) => Self::Error(msg),
+        }
+    }
+}
+
+/// Deterministic newer release used by off-screen `--shot settings:general-update`.
+#[cfg(any(debug_assertions, test))]
+pub fn demo_release(lang: crate::format::Lang) -> ReleaseInfo {
+    let summary = match lang {
+        crate::format::Lang::Fr => {
+            "Panneau horloge et calendrier, graphiques matériel natifs et vérificateur de mises à jour."
+        }
+        crate::format::Lang::En => {
+            "Clock and calendar flyout, native hardware detail graphs, and built-in update checks."
+        }
+    };
+    ReleaseInfo {
+        version: "0.3.0".into(),
+        tag: "v0.3.0".into(),
+        release_url: "https://github.com/raph559/Taskless/releases/tag/v0.3.0".into(),
+        installer_url: Some(
+            "https://github.com/raph559/Taskless/releases/download/v0.3.0/Taskless-Setup-0.3.0-x64.exe"
+                .into(),
+        ),
+        installer_size: Some(3_420_000),
+        summary: summary.into(),
+    }
+}
+
 /// The compiled Taskless package version (`CARGO_PKG_VERSION`).
-#[allow(dead_code)]
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
 /// Current Unix timestamp in seconds.
-#[allow(dead_code)]
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -135,7 +176,6 @@ pub fn now_unix() -> u64 {
 /// (`last_check_unix == 0`), when at least [`AUTO_CHECK_COOLDOWN_SECS`] have
 /// elapsed, or when the clock moved backwards (`now_unix < last_check_unix`)
 /// so a future timestamp cannot permanently suppress updates.
-#[allow(dead_code)]
 pub fn should_auto_check(last_check_unix: u64, now_unix: u64) -> bool {
     last_check_unix == 0
         || now_unix < last_check_unix
@@ -145,7 +185,6 @@ pub fn should_auto_check(last_check_unix: u64, now_unix: u64) -> bool {
 /// Validates that `url` stays strictly within this repository's GitHub URL
 /// prefix and contains no control, whitespace, quote, backslash, or path
 /// traversal sequences.
-#[allow(dead_code)]
 pub fn is_safe_release_url(url: &str) -> bool {
     if !url.starts_with(RELEASES_PREFIX) || url.len() > MAX_URL_LEN {
         return false;
@@ -170,7 +209,6 @@ pub fn is_safe_release_url(url: &str) -> bool {
 
 /// Opens a validated Taskless GitHub release URL in the default browser.
 /// Returns `false` without invoking the shell if `url` fails validation.
-#[allow(dead_code)]
 pub fn open_url(url: &str) -> bool {
     if !is_safe_release_url(url) {
         return false;
@@ -195,7 +233,6 @@ pub fn open_url(url: &str) -> bool {
 
 /// Parses a GitHub Releases `/releases/latest` JSON payload and compares it
 /// against `current`.
-#[allow(dead_code)]
 pub fn parse_latest_release(json: &str, current: &str) -> CheckResult {
     let Some(current_ver) = Version::parse(current) else {
         return CheckResult::Error("invalid current version".into());
@@ -282,7 +319,6 @@ fn is_x64_installer_name(name: &str) -> bool {
 }
 
 /// Fetches the latest GitHub release synchronously using WinHTTP.
-#[allow(dead_code)]
 pub fn check_now() -> CheckResult {
     match fetch_latest_json() {
         Ok(body) => parse_latest_release(&body, current_version()),
@@ -292,7 +328,6 @@ pub fn check_now() -> CheckResult {
 
 /// Runs [`check_now`] once on a single short-lived `"taskless-updater"` thread
 /// and delivers the result to `on_done` before the thread exits.
-#[allow(dead_code)]
 pub fn check_async<F: FnOnce(CheckResult) + Send + 'static>(on_done: F) {
     let slot = Arc::new(Mutex::new(Some(on_done)));
     let worker_slot = Arc::clone(&slot);
@@ -389,7 +424,10 @@ fn add_request_header(request: &HttpHandle, header: &str) -> Result<(), String> 
 fn fetch_latest_json() -> Result<String, String> {
     let (host, path) =
         split_https_url(LATEST_API_URL).ok_or_else(|| "invalid update endpoint URL".to_string())?;
-    let agent = HSTRING::from(format!("Taskless/{}", current_version()));
+    let agent = HSTRING::from(format!(
+        "{REPO_NAME}/{} (+https://github.com/{REPO_OWNER}/{REPO_NAME})",
+        current_version()
+    ));
 
     let session = HttpHandle::new(unsafe {
         WinHttpOpen(
@@ -1530,5 +1568,14 @@ mod tests {
         assert!(classify_http_status(503).unwrap_err().contains("503"));
         assert!(Version::parse(current_version()).is_some());
         assert!(now_unix() > 1_700_000_000);
+
+        for lang in [crate::format::Lang::Fr, crate::format::Lang::En] {
+            let demo = demo_release(lang);
+            assert!(Version::parse(&demo.version).unwrap() > Version::parse(current_version()).unwrap());
+            assert!(is_safe_release_url(&demo.release_url));
+            assert!(is_safe_release_url(demo.download_url()));
+            assert!(demo.installer_size.is_some_and(|s| s > 0));
+            assert!(!demo.summary.trim().is_empty());
+        }
     }
 }

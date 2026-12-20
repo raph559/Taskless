@@ -363,6 +363,11 @@ pub static SETTINGS: &[Setting] = &[
         "Dessin du texte et des icônes", "Text and icon drawing", Choice(RENDERERS))
         .sub("Au prochain démarrage de Taskless", "From Taskless's next start")
         .words("rendu gpu cpu performance mémoire rendering memory"),
+    setting(General, "general", "check_updates",
+        "Vérifier les mises à jour automatiquement", "Check for updates automatically", Toggle)
+        .sub("Au démarrage, au plus toutes les 6 heures", "At startup, at most once every 6 hours")
+        .words("mise à jour mises à jour update updates version github")
+        .card("Mises à jour", "Updates"),
     // Dock
     setting(Dock, "dock", "enabled", "Afficher le dock", "Show the dock", Toggle)
         .words("activer désactiver barre du bas enable disable bottom")
@@ -466,6 +471,12 @@ pub static SETTINGS: &[Setting] = &[
         slider(250.0, 5000.0, 250.0, true, " ms"))
         .words("statistiques intervalle fréquence stats interval")
         .needs(|c| c.topbar.enabled && !c.topbar.modules.is_empty()),
+    setting(Bar, "topbar", "own_clock_panel",
+        "Panneau horloge et calendrier", "Clock and calendar panel", Toggle)
+        .sub("Clic sur l'horloge · Sinon, notifications Windows",
+            "Clicking the clock · Otherwise, Windows notifications")
+        .words("horloge calendrier clock calendar date heure notification")
+        .needs(|c| c.topbar.enabled),
     setting(Bar, "topbar", "drag_window",
         "Glisser la barre déplace la fenêtre", "Dragging the bar moves the window", Choice(DRAG))
         .words("souris bouger mouse move")
@@ -1129,5 +1140,22 @@ mod tests {
         assert_eq!(toggle_chip(&cur, MODULES, "net_up"), ["cpu", "ram", "net", "net_up"]);
         assert_eq!(toggle_chip(&cur, MODULES, "ram"), ["cpu", "net"]);
         assert_eq!(chip_columns(), 5);
+    }
+
+    #[test]
+    fn clock_panel_and_update_settings_are_searchable_in_both_languages() {
+        let keys = |q: &str| -> Vec<&str> { search(q).into_iter().map(|i| SETTINGS[i].key).collect() };
+        for q in ["horloge", "calendrier", "clock", "calendar", "date", "heure"] {
+            assert!(
+                keys(q).contains(&"own_clock_panel"),
+                "query {q:?} should match own_clock_panel"
+            );
+        }
+        for q in ["mise à jour", "mises à jour", "update", "updates", "version", "github"] {
+            assert!(
+                keys(q).contains(&"check_updates"),
+                "query {q:?} should match check_updates"
+            );
+        }
     }
 }

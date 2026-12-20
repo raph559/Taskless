@@ -11,7 +11,7 @@
 //! animations: a click or a hover animates without redrawing.
 
 use crate::config::{Color, Config};
-use crate::format::Lang;
+use crate::format::{self, Lang};
 use crate::gfx::{self, Edge, Gfx, Glass, v2, v3};
 use crate::motion::Motion;
 use crate::search::field::{Edit, Field};
@@ -21,6 +21,7 @@ use crate::settings_model::{
     RESET_SIZE, SEARCH_BOX, SEARCH_TEXT, SETTINGS, SIDE_ITEM_H, SIDE_ROW, SIDE_TOP, SIDE_X,
     SIDEBAR_W, Section, TITLE_H, WIN_H, WIN_W,
 };
+use crate::updater::{self, UpdateStatus};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
@@ -61,6 +62,10 @@ pub enum Action {
     },
     /// Write every setting of the window back to its default.
     ResetAll,
+    /// Trigger an asynchronous GitHub Releases update check.
+    CheckUpdates,
+    /// Open a validated GitHub release or installer URL.
+    OpenUpdateUrl(String),
 }
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -90,6 +95,18 @@ const PILL: Color = Color::rgba(255, 255, 255, 46);
 const SELECTED: Color = Color::rgba(255, 255, 255, 30);
 const HOVER: Color = Color::rgba(255, 255, 255, 18);
 const ERROR_TEXT: Color = Color::rgba(255, 140, 130, 255);
+/// WCAG AA cobalt blue (`#2563EB`, 5.17:1 with white text) for primary update actions.
+const UPDATE_PRIMARY: Color = Color::rgba(37, 99, 235, 255);
+const UPDATE_PRIMARY_RIM: Color = Color::rgba(147, 197, 253, 120);
+const UPDATE_BTN_BG: Color = Color::rgba(255, 255, 255, 16);
+const UPDATE_BTN_DISABLED_BG: Color = Color::rgba(255, 255, 255, 8);
+const UPDATE_BTN_DISABLED_EDGE: Color = Color::rgba(255, 255, 255, 20);
+const UPDATE_OK_ACCENT: Color = Color::rgba(74, 222, 128, 255);
+const UPDATE_AVAIL_ACCENT: Color = Color::rgba(96, 165, 250, 255);
+const FOCUS_RING: Color = Color::rgba(255, 255, 255, 220);
+const UPDATE_BTN_H: f32 = 30.0;
+const UPDATE_BTN_GAP: f32 = 8.0;
+const UPDATE_ROW_COMPACT_H: f32 = 62.0;
 const TOGGLE: (f32, f32) = (40.0, 24.0);
 const KNOB: f32 = 20.0;
 const THUMB: f32 = 18.0;
@@ -203,19 +220,44 @@ enum Button {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UpdateButtonKind {
+    CheckNow,
+    Download,
+    ReleaseNotes,
+}
+
+#[derive(Clone, Debug)]
+struct UpdateButton {
+    kind: UpdateButtonKind,
+    rect: Rect,
+    primary: bool,
+    enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+struct UpdateBlock {
+    y: f32,
+    h: f32,
+    buttons: Vec<UpdateButton>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hover {
     Button(Button),
     Side(Section),
     Page(usize, Target),
+    Update(usize),
 }
 
 struct Formats {
     label: IDWriteTextFormat,
     sub: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    small_semi: IDWriteTextFormat,
     title: IDWriteTextFormat,
     side_title: IDWriteTextFormat,
     icon: IDWriteTextFormat,
+    badge: IDWriteTextFormat,
     close: IDWriteTextFormat,
     reset: IDWriteTextFormat,
     clear: IDWriteTextFormat,
@@ -229,6 +271,9 @@ pub struct Settings {
     config: Config,
     /// The config file's error, if it does not parse: nothing is written.
     error: Option<String>,
+    /// Live GitHub release update check status shown inside the Updates card.
+    update_status: UpdateStatus,
+    update_block: Option<UpdateBlock>,
     page: PageLayout,
     screens: screens::Screens,
     /// The search: while it holds text the page shows what it finds.
@@ -245,6 +290,8 @@ pub struct Settings {
     /// The slider row being dragged.
     dragging: Option<usize>,
     pressed: Option<Button>,
+    pressed_update: Option<usize>,
+    focused_update: Option<usize>,
     hover: Option<Hover>,
     /// The pointer's last place (window DIPs), to find what is under it
     /// after a scroll.
@@ -260,6 +307,8 @@ pub struct Settings {
     hot: Option<ShapeVisual>,
     /// The hover highlight over the page (in the scrolled content).
     page_hover: Option<ShapeVisual>,
+    /// Keyboard focus ring over an active page action button.
+    focus_ring: Option<ShapeVisual>,
     sidebar: Option<CompositionDrawingSurface>,
     header_clip: Option<ContainerVisual>,
     header: Option<SpriteVisual>,
@@ -283,13 +332,107 @@ fn formats(gfx: &Gfx, config: &Config) -> Result<Formats> {
         label: gfx.text_format(font, 13.5, normal)?,
         sub: gfx.text_format(font, 11.5, normal)?,
         small: gfx.text_format(font, 12.5, normal)?,
+        small_semi: gfx.text_format(font, 12.5, semi)?,
         title: gfx.text_format(font, 19.0, semi)?,
         side_title: gfx.text_format(font, 12.0, semi)?,
         icon: gfx.text_format(icons, 15.0, normal)?,
+        badge: gfx.text_format(icons, 13.0, normal)?,
         close: gfx.text_format(icons, 10.0, normal)?,
         reset: gfx.text_format(icons, 12.0, normal)?,
         clear: gfx.text_format(icons, 8.5, normal)?,
     })
+}
+
+/// Single-line text clipped cleanly with an ellipsis inside `max_w`.
+fn trimmed_text(
+    gfx: &Gfx,
+    text: &str,
+    format: &IDWriteTextFormat,
+    max_w: f32,
+    height: f32,
+) -> Result<gfx::TextBlock> {
+    unsafe {
+        let layout = gfx
+            .dwrite
+            .CreateTextLayout(&gfx::wide(text), format, max_w.max(1.0), height)?;
+        let sign = gfx.dwrite.CreateEllipsisTrimmingSign(format)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        layout.SetTrimming(&trimming, &sign)?;
+        layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut m)?;
+        Ok(gfx::TextBlock {
+            layout,
+            width: m.widthIncludingTrailingWhitespace.ceil().min(max_w.max(1.0)),
+        })
+    }
+}
+
+/// Wrapped multi-line text clipped cleanly with an ellipsis inside `max_w x max_h`.
+fn wrapped_text(
+    gfx: &Gfx,
+    text: &str,
+    format: &IDWriteTextFormat,
+    max_w: f32,
+    max_h: f32,
+) -> Result<(gfx::TextBlock, f32)> {
+    unsafe {
+        let layout = gfx
+            .dwrite
+            .CreateTextLayout(&gfx::wide(text), format, max_w.max(1.0), max_h.max(1.0))?;
+        let sign = gfx.dwrite.CreateEllipsisTrimmingSign(format)?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        layout.SetTrimming(&trimming, &sign)?;
+        layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut m)?;
+        let h = m.height.ceil().clamp(16.0, max_h);
+        Ok((
+            gfx::TextBlock {
+                layout,
+                width: m.widthIncludingTrailingWhitespace.ceil().min(max_w.max(1.0)),
+            },
+            h,
+        ))
+    }
+}
+
+/// Expands the card containing `page.rows[row_idx]` by `extra_h` right below
+/// that row, shifting subsequent rows, cards and titles down without overlap.
+/// Returns the Y coordinate where the inserted block begins.
+fn insert_update_row(page: &mut PageLayout, row_idx: usize, extra_h: f32) -> f32 {
+    let row = page.rows[row_idx];
+    let status_y = row.y + row.h;
+    if let Some(card_idx) = page
+        .cards
+        .iter()
+        .position(|(top, h)| row.y >= *top - 0.01 && row.y + row.h <= *top + *h + 0.01)
+    {
+        page.cards[card_idx].1 += extra_h;
+        for (top, _) in page.cards.iter_mut().skip(card_idx + 1) {
+            *top += extra_h;
+        }
+        for (y, _) in page.titles.iter_mut().skip(card_idx + 1) {
+            *y += extra_h;
+        }
+    }
+    for (i, r) in page.rows.iter_mut().enumerate() {
+        if i != row_idx && r.y >= status_y - 0.01 {
+            r.y += extra_h;
+        }
+    }
+    page.height += extra_h;
+    status_y
 }
 
 /// `r` (DIPs) in whole pixels: edges rounded, so a control never sits
@@ -341,18 +484,30 @@ fn segment_widths(labels: &[gfx::TextBlock]) -> Vec<f32> {
     labels.iter().map(|b| (b.width + 22.0).max(44.0)).collect()
 }
 
+/// Initial view and state when opening the settings window.
+pub struct OpenOptions {
+    pub section: Section,
+    pub error: Option<String>,
+    pub update_status: UpdateStatus,
+    pub activate: bool,
+}
+
 impl Settings {
     /// Opens the window centred on the screen under the pointer.
-    /// `activate`: take the focus (false for screenshots in debug runs).
+    /// `opts.activate`: take the focus (false for screenshots in debug runs).
     pub fn open(
         gfx: &Gfx,
         class: PCWSTR,
         config: &Config,
         lang: Lang,
-        section: Section,
-        error: Option<String>,
-        activate: bool,
+        opts: OpenOptions,
     ) -> Result<Self> {
+        let OpenOptions {
+            section,
+            error,
+            update_status,
+            activate,
+        } = opts;
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
@@ -422,6 +577,8 @@ impl Settings {
             section,
             config: config.clone(),
             error,
+            update_status,
+            update_block: None,
             page: model::page(&[], 0, &|_| (0.0, 0.0)),
             screens: screens::Screens::default(),
             search: Field::default(),
@@ -433,6 +590,8 @@ impl Settings {
             scroll: 0.0,
             dragging: None,
             pressed: None,
+            pressed_update: None,
+            focused_update: None,
             hover: None,
             pointer: None,
             confirm_reset: false,
@@ -443,6 +602,7 @@ impl Settings {
             side_highlight: None,
             hot: None,
             page_hover: None,
+            focus_ring: None,
             sidebar: None,
             header_clip: None,
             header: None,
@@ -514,6 +674,30 @@ impl Settings {
             self.apply_values(gfx, true)
         };
         if let Err(e) = result {
+            crate::log!("settings: {e}");
+        }
+    }
+
+    /// Updates the live GitHub release status card when visible.
+    pub fn set_update_status(&mut self, gfx: &Gfx, status: UpdateStatus) {
+        if status == self.update_status {
+            return;
+        }
+        self.update_status = status;
+        if self.update_block.is_some()
+            && let Err(e) = self.refresh_page(gfx).and_then(|_| self.update_hover())
+        {
+            crate::log!("settings update status: {e}");
+        }
+    }
+
+    /// Switches to General and scrolls the Updates card into view.
+    pub fn focus_updates(&mut self, gfx: &Gfx) {
+        if let Err(e) = self.show_section(gfx, Section::General) {
+            crate::log!("settings: {e}");
+            return;
+        }
+        if let Err(e) = self.ensure_update_visible(true) {
             crate::log!("settings: {e}");
         }
     }
@@ -874,6 +1058,10 @@ impl Settings {
         scroller.Children()?.RemoveAll()?;
         self.hover = None;
         self.dragging = None;
+        self.pressed_update = None;
+        self.focused_update = None;
+        self.update_block = None;
+        self.focus_ring = None;
         let f = &self.formats;
         let theme = &self.config.theme;
         let (text, soft, accent) = (theme.text, theme.text_secondary, theme.accent);
@@ -939,6 +1127,217 @@ impl Settings {
             (text_w, control_w + RESET_SIZE + 8.0)
         };
         self.page = model::page(&indices, self.screens.len(), &widths);
+
+        // Live GitHub release status and action buttons inside the Updates card.
+        struct UpdateDraw {
+            y: f32,
+            icon: Option<(gfx::TextBlock, Color)>,
+            title: gfx::TextBlock,
+            title_color: Color,
+            meta: Option<gfx::TextBlock>,
+            sub: Option<(gfx::TextBlock, f32, Color)>,
+            buttons: Vec<(UpdateButton, gfx::TextBlock, Color)>,
+        }
+        let mut update_draw: Option<UpdateDraw> = None;
+        if let Some(row_idx) = self.page.rows.iter().position(|r| {
+            SETTINGS[r.setting].table == "general" && SETTINGS[r.setting].key == "check_updates"
+        }) {
+            let fr = self.lang == Lang::Fr;
+            let cur = updater::current_version();
+            let check_lbl = if matches!(self.update_status, UpdateStatus::Checking) {
+                if fr { "Vérification…" } else { "Checking…" }
+            } else if fr {
+                "Vérifier maintenant"
+            } else {
+                "Check now"
+            };
+            let check_block = gfx.layout(check_lbl, &f.small, UPDATE_BTN_H)?;
+            let check_w = (check_block.width + 26.0).max(96.0);
+
+            match &self.update_status {
+                UpdateStatus::Available(info) => {
+                    let ver = info.version.trim_start_matches(['v', 'V']);
+                    let meta_text = match info.installer_size {
+                        Some(sz) => format!("v{cur} → v{ver} · {}", format::bytes(sz, self.lang)),
+                        None => format!("v{cur} → v{ver}"),
+                    };
+                    let meta_block = gfx.layout(&meta_text, &f.sub, 20.0)?;
+                    let badge_block = gfx.layout("\u{E896}", &f.badge, 20.0)?;
+                    let title_max = (right - left - meta_block.width - 14.0 - badge_block.width - 8.0).max(120.0);
+                    let title_str = if fr {
+                        format!("Mise à jour v{ver} disponible")
+                    } else {
+                        format!("Update v{ver} available")
+                    };
+                    let title_block = trimmed_text(gfx, &title_str, &f.label, title_max, 20.0)?;
+
+                    let summary = info.summary.trim();
+                    let (sub, btn_rel_y) = if !summary.is_empty() {
+                        let (sb, sh) = wrapped_text(gfx, summary, &f.sub, right - left, 34.0)?;
+                        (Some((sb, 36.0, text.with_alpha(0.84))), 36.0 + sh + 10.0)
+                    } else {
+                        (None, 42.0)
+                    };
+                    let extra_h = btn_rel_y + UPDATE_BTN_H + 12.0;
+                    let status_y = insert_update_row(&mut self.page, row_idx, extra_h);
+                    let btn_y = status_y + btn_rel_y;
+
+                    let dl_lbl = if fr { "Télécharger" } else { "Download" };
+                    let dl_block = gfx.layout(dl_lbl, &f.small_semi, UPDATE_BTN_H)?;
+                    let dl_w = (dl_block.width + 28.0).max(92.0);
+                    let notes_lbl = if fr { "Notes de version" } else { "Release notes" };
+                    let notes_block = gfx.layout(notes_lbl, &f.small, UPDATE_BTN_H)?;
+                    let notes_w = (notes_block.width + 24.0).max(96.0);
+
+                    let dl_rect = (left, btn_y, dl_w, UPDATE_BTN_H);
+                    let notes_rect = (left + dl_w + UPDATE_BTN_GAP, btn_y, notes_w, UPDATE_BTN_H);
+                    let check_x = (right - check_w).max(notes_rect.0 + notes_rect.2 + UPDATE_BTN_GAP);
+                    let check_rect = (check_x, btn_y, check_w, UPDATE_BTN_H);
+
+                    let buttons = vec![
+                        (
+                            UpdateButton {
+                                kind: UpdateButtonKind::Download,
+                                rect: dl_rect,
+                                primary: true,
+                                enabled: true,
+                            },
+                            dl_block,
+                            Color::rgba(255, 255, 255, 255),
+                        ),
+                        (
+                            UpdateButton {
+                                kind: UpdateButtonKind::ReleaseNotes,
+                                rect: notes_rect,
+                                primary: false,
+                                enabled: true,
+                            },
+                            notes_block,
+                            text,
+                        ),
+                        (
+                            UpdateButton {
+                                kind: UpdateButtonKind::CheckNow,
+                                rect: check_rect,
+                                primary: false,
+                                enabled: true,
+                            },
+                            check_block,
+                            text,
+                        ),
+                    ];
+                    self.update_block = Some(UpdateBlock {
+                        y: status_y,
+                        h: extra_h,
+                        buttons: buttons.iter().map(|(b, _, _)| b.clone()).collect(),
+                    });
+                    update_draw = Some(UpdateDraw {
+                        y: status_y,
+                        icon: Some((badge_block, UPDATE_AVAIL_ACCENT)),
+                        title: title_block,
+                        title_color: text,
+                        meta: Some(meta_block),
+                        sub,
+                        buttons,
+                    });
+                }
+                other => {
+                    let extra_h = UPDATE_ROW_COMPACT_H;
+                    let status_y = insert_update_row(&mut self.page, row_idx, extra_h);
+                    let btn_rect = (
+                        right - check_w,
+                        status_y + (extra_h - UPDATE_BTN_H) / 2.0,
+                        check_w,
+                        UPDATE_BTN_H,
+                    );
+                    let text_max = (btn_rect.0 - left - 14.0).max(120.0);
+                    let enabled = !matches!(other, UpdateStatus::Checking);
+                    let (icon, title_str, title_color, sub_str) = match other {
+                        UpdateStatus::Idle => (
+                            None,
+                            if fr {
+                                format!("Version actuelle : v{cur}")
+                            } else {
+                                format!("Current version: v{cur}")
+                            },
+                            text,
+                            if fr {
+                                "Vérifier sur GitHub Releases".to_string()
+                            } else {
+                                "Check GitHub Releases".to_string()
+                            },
+                        ),
+                        UpdateStatus::Checking => (
+                            None,
+                            if fr {
+                                "Recherche de mise à jour…".to_string()
+                            } else {
+                                "Checking for updates…".to_string()
+                            },
+                            text,
+                            if fr {
+                                format!("Version actuelle : v{cur}")
+                            } else {
+                                format!("Current version: v{cur}")
+                            },
+                        ),
+                        UpdateStatus::UpToDate { current } => {
+                            let ver = current.trim_start_matches(['v', 'V']);
+                            (
+                                Some((gfx.layout("\u{E73E}", &f.badge, 20.0)?, UPDATE_OK_ACCENT)),
+                                if fr {
+                                    "Taskless est à jour".to_string()
+                                } else {
+                                    "Taskless is up to date".to_string()
+                                },
+                                text,
+                                if fr {
+                                    format!("Version v{ver} installée")
+                                } else {
+                                    format!("Installed version v{ver}")
+                                },
+                            )
+                        }
+                        UpdateStatus::Error(msg) => (
+                            None,
+                            if fr {
+                                "Impossible de vérifier les mises à jour".to_string()
+                            } else {
+                                "Could not check for updates".to_string()
+                            },
+                            ERROR_TEXT,
+                            msg.clone(),
+                        ),
+                        UpdateStatus::Available(_) => unreachable!(),
+                    };
+                    let icon_w = icon.as_ref().map_or(0.0, |(b, _)| b.width + 8.0);
+                    let title_block =
+                        trimmed_text(gfx, &title_str, &f.label, (text_max - icon_w).max(80.0), 20.0)?;
+                    let sub_block = trimmed_text(gfx, &sub_str, &f.sub, text_max, 16.0)?;
+                    let btn_text_color = if enabled { text } else { soft.with_alpha(0.7) };
+                    let btn = UpdateButton {
+                        kind: UpdateButtonKind::CheckNow,
+                        rect: btn_rect,
+                        primary: false,
+                        enabled,
+                    };
+                    self.update_block = Some(UpdateBlock {
+                        y: status_y,
+                        h: extra_h,
+                        buttons: vec![btn.clone()],
+                    });
+                    update_draw = Some(UpdateDraw {
+                        y: status_y,
+                        icon,
+                        title: title_block,
+                        title_color,
+                        meta: None,
+                        sub: Some((sub_block, 33.0, soft)),
+                        buttons: vec![(btn, check_block, btn_text_color)],
+                    });
+                }
+            }
+        }
 
         // The cards' titles: among results, with their section's name.
         let results = !self.search.text().trim().is_empty();
@@ -1116,11 +1515,31 @@ impl Settings {
             });
         }
 
+        if let Some(ud) = &update_draw {
+            for (btn, _, _) in &ud.buttons {
+                let px = snap(btn.rect, s);
+                let (bg, edge) = if btn.primary {
+                    (UPDATE_PRIMARY, UPDATE_PRIMARY_RIM)
+                } else if btn.enabled {
+                    (UPDATE_BTN_BG, CHIP_EDGE)
+                } else {
+                    (UPDATE_BTN_DISABLED_BG, UPDATE_BTN_DISABLED_EDGE)
+                };
+                tracks.push(shape(gfx, bg, px, 8.0 * s, None)?.0);
+                tracks.push(shape(gfx, edge, px, 8.0 * s, Some(1.0))?.0);
+            }
+        }
+        let (focus_ring, _) = shape(gfx, FOCUS_RING, (0.0, 0.0, 1.0, 1.0), 9.5 * s, Some(1.5 * s))?;
+        focus_ring.SetOpacity(0.0)?;
+        tops.push(focus_ring.clone().cast()?);
+        self.focus_ring = Some(focus_ring);
+
         // Below the controls: cards and separators.
         // Room for the note when there is nothing on it.
         let height = if none.is_some() { 120.0 } else { self.page.height };
         let under = gfx.surface((PANE_W * s).round(), (height * s).round())?;
         let cards = self.page.cards.clone();
+        let update_sep_y = update_draw.as_ref().map(|u| u.y);
         gfx.draw(&under, s, |ctx| {
             for (top, h) in &cards {
                 gfx::fill_rounded(ctx, gfx::rect(CARD_X, *top, CARD_W, *h), 12.0, CARD)?;
@@ -1138,6 +1557,11 @@ impl Settings {
                     let r = gfx::rect(left, y, CARD_W - 2.0 * CARD_PAD, 1.0 / s);
                     gfx::fill_rounded(ctx, r, 0.0, SEPARATOR)?;
                 }
+            }
+            if let Some(uy) = update_sep_y {
+                let y = ((uy * s).round() - 0.5) / s;
+                let r = gfx::rect(left, y, CARD_W - 2.0 * CARD_PAD, 1.0 / s);
+                gfx::fill_rounded(ctx, r, 0.0, SEPARATOR)?;
             }
             Ok(())
         })?;
@@ -1194,6 +1618,26 @@ impl Settings {
                     let x = rc.0 + (rc.2 - b.width) / 2.0;
                     let y = rc.1 + (rc.3 - SEGMENT_H) / 2.0;
                     gfx::draw_text(ctx, b, x, y, text)?;
+                }
+            }
+            if let Some(ud) = &update_draw {
+                let title_y = ud.y + 11.0;
+                let mut tx = left;
+                if let Some((icon, color)) = &ud.icon {
+                    gfx::draw_text(ctx, icon, left, title_y, *color)?;
+                    tx += icon.width + 8.0;
+                }
+                gfx::draw_text(ctx, &ud.title, tx, title_y, ud.title_color)?;
+                if let Some(meta) = &ud.meta {
+                    gfx::draw_text(ctx, meta, right - meta.width, title_y, soft)?;
+                }
+                if let Some((sub, rel_y, color)) = &ud.sub {
+                    gfx::draw_text(ctx, sub, left, ud.y + *rel_y, *color)?;
+                }
+                for (btn, lbl, color) in &ud.buttons {
+                    let x = btn.rect.0 + (btn.rect.2 - lbl.width) / 2.0;
+                    let y = btn.rect.1 + (btn.rect.3 - UPDATE_BTN_H) / 2.0;
+                    gfx::draw_text(ctx, lbl, x, y, *color)?;
                 }
             }
             Ok(())
@@ -1491,6 +1935,99 @@ impl Settings {
         target_at(&rows, px, py)
     }
 
+    fn update_button_at(&self, px: f32, py: f32) -> Option<usize> {
+        let block = self.update_block.as_ref()?;
+        block
+            .buttons
+            .iter()
+            .position(|b| b.enabled && model::inside(b.rect, px, py))
+    }
+
+    fn activate_update_button(&self, idx: usize) -> Option<Action> {
+        let btn = self.update_block.as_ref()?.buttons.get(idx)?;
+        if !btn.enabled {
+            return None;
+        }
+        match btn.kind {
+            UpdateButtonKind::CheckNow => Some(Action::CheckUpdates),
+            UpdateButtonKind::Download => match &self.update_status {
+                UpdateStatus::Available(info) => {
+                    Some(Action::OpenUpdateUrl(info.download_url().to_string()))
+                }
+                _ => None,
+            },
+            UpdateButtonKind::ReleaseNotes => match &self.update_status {
+                UpdateStatus::Available(info) => {
+                    Some(Action::OpenUpdateUrl(info.release_url.clone()))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn clear_update_focus(&mut self) -> Result<()> {
+        if self.focused_update.take().is_some()
+            && let Some(ring) = &self.focus_ring
+        {
+            ring.SetOpacity(0.0)?;
+        }
+        Ok(())
+    }
+
+    fn sync_focus_ring(&self) -> Result<()> {
+        let Some(ring) = &self.focus_ring else {
+            return Ok(());
+        };
+        let target = self
+            .focused_update
+            .and_then(|idx| self.update_block.as_ref()?.buttons.get(idx))
+            .filter(|b| b.enabled);
+        match target {
+            Some(btn) => {
+                let p = snap(
+                    (btn.rect.0 - 2.0, btn.rect.1 - 2.0, btn.rect.2 + 4.0, btn.rect.3 + 4.0),
+                    self.scale,
+                );
+                ring.SetOffset(v3(p.0, p.1))?;
+                ring.SetSize(v2(p.2, p.3))?;
+                ring.SetOpacity(1.0)
+            }
+            None => ring.SetOpacity(0.0),
+        }
+    }
+
+    fn ensure_update_visible(&mut self, snap_now: bool) -> Result<()> {
+        let Some(block) = &self.update_block else {
+            return Ok(());
+        };
+        let view_h = WIN_H - HEADER_H;
+        let max_scroll = (self.page.height - view_h).max(0.0);
+        let bottom = block.y + block.h + 24.0;
+        let top = (block.y - 84.0).max(0.0);
+        let target = if bottom > self.scroll + view_h {
+            (bottom - view_h).clamp(0.0, max_scroll)
+        } else if top < self.scroll {
+            top.clamp(0.0, max_scroll)
+        } else {
+            self.scroll
+        };
+        if (target - self.scroll).abs() < 0.5 {
+            return Ok(());
+        }
+        if snap_now {
+            self.scroll = target;
+            if let Some(sc) = &self.scroller {
+                let implicit = sc.ImplicitAnimations()?;
+                sc.SetImplicitAnimations(None)?;
+                sc.SetOffset(v3(0.0, -(target * self.scale).round()))?;
+                sc.SetImplicitAnimations(&implicit)?;
+            }
+            self.update_hover()
+        } else {
+            self.scroll_by(target - self.scroll)
+        }
+    }
+
     fn hover_at(&self, x: f32, y: f32) -> Option<Hover> {
         if let Some(b) = Self::button_at(x, y) {
             return Some(Hover::Button(b));
@@ -1500,6 +2037,9 @@ impl Settings {
             return (!shown).then_some(Hover::Side(sec));
         }
         let (px, py) = self.page_point(x, y)?;
+        if let Some(idx) = self.update_button_at(px, py) {
+            return Some(Hover::Update(idx));
+        }
         let (row, target) = self.page_target(px, py)?;
         Some(Hover::Page(row, target))
     }
@@ -1571,6 +2111,14 @@ impl Settings {
                         _ => None,
                     };
                 }
+            }
+            Some(Hover::Update(idx)) => {
+                page_rect = self
+                    .update_block
+                    .as_ref()
+                    .and_then(|b| b.buttons.get(idx))
+                    .filter(|b| b.enabled)
+                    .map(|b| b.rect);
             }
             None => {}
         }
@@ -1756,6 +2304,7 @@ impl Settings {
                 }
                 WM_LBUTTONDOWN => {
                     let (x, y) = self.dips(lp);
+                    self.clear_update_focus()?;
                     unsafe {
                         SetCapture(self.hwnd);
                     }
@@ -1781,11 +2330,17 @@ impl Settings {
                         self.show_section(gfx, sec)?;
                         return Ok((done, None));
                     }
-                    let action = match self.page_point(x, y) {
-                        Some((px, py)) if self.error.is_none() => self.press_page(gfx, px, py)?,
-                        _ => None,
-                    };
-                    (done, action)
+                    if let Some((px, py)) = self.page_point(x, y) {
+                        if let Some(idx) = self.update_button_at(px, py) {
+                            self.pressed_update = Some(idx);
+                            return Ok((done, None));
+                        }
+                        if self.error.is_none() {
+                            let action = self.press_page(gfx, px, py)?;
+                            return Ok((done, action));
+                        }
+                    }
+                    (done, None)
                 }
                 WM_LBUTTONUP => {
                     unsafe {
@@ -1798,6 +2353,15 @@ impl Settings {
                     if let Some(action) = self.release_slider() {
                         self.update_hover()?;
                         return Ok((done, Some(action)));
+                    }
+                    if let Some(pressed_idx) = self.pressed_update.take() {
+                        let action = self
+                            .page_point(x, y)
+                            .and_then(|(px, py)| self.update_button_at(px, py))
+                            .filter(|&idx| idx == pressed_idx)
+                            .and_then(|idx| self.activate_update_button(idx));
+                        self.update_hover()?;
+                        return Ok((done, action));
                     }
                     let pressed = self.pressed.take();
                     let action = match (pressed, Self::button_at(x, y)) {
@@ -1841,6 +2405,7 @@ impl Settings {
                 }
                 WM_CAPTURECHANGED => {
                     self.search.dragging = false;
+                    self.pressed_update = None;
                     let action = self.release_slider();
                     (done, action)
                 }
@@ -1868,12 +2433,54 @@ impl Settings {
                         }
                     }
                     match vk {
+                        VK_TAB => {
+                            let enabled: Vec<usize> = self
+                                .update_block
+                                .as_ref()
+                                .map(|b| {
+                                    b.buttons
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, btn)| btn.enabled)
+                                        .map(|(i, _)| i)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if enabled.is_empty() {
+                                (None, None)
+                            } else {
+                                self.focus_search(gfx, false)?;
+                                let shift = down(VK_SHIFT);
+                                let next = match self.focused_update.and_then(|cur| {
+                                    enabled.iter().position(|&idx| idx == cur)
+                                }) {
+                                    Some(pos) if shift => {
+                                        enabled[(pos + enabled.len() - 1) % enabled.len()]
+                                    }
+                                    Some(pos) => enabled[(pos + 1) % enabled.len()],
+                                    None if shift => *enabled.last().unwrap(),
+                                    None => enabled[0],
+                                };
+                                self.focused_update = Some(next);
+                                self.ensure_update_visible(false)?;
+                                self.sync_focus_ring()?;
+                                (done, None)
+                            }
+                        }
+                        VK_RETURN | VK_SPACE if !self.searching && self.focused_update.is_some() => {
+                            let action = self
+                                .focused_update
+                                .and_then(|idx| self.activate_update_button(idx));
+                            (done, action)
+                        }
                         VK_ESCAPE if !self.search.text().is_empty() => {
+                            self.clear_update_focus()?;
                             self.search.clear();
                             self.searched(gfx)?;
                             (done, None)
                         }
                         _ if ctrl && vk.0 == b'F' as u16 => {
+                            self.clear_update_focus()?;
                             self.searching = true;
                             self.search.key(self.hwnd, VK_A.0, true, false);
                             self.draw_search(gfx)?;
@@ -1882,6 +2489,7 @@ impl Settings {
                         VK_ESCAPE => (done, Some(Action::Close)),
                         _ if ctrl && vk.0 == b'W' as u16 => (done, Some(Action::Close)),
                         VK_UP | VK_DOWN => {
+                            self.clear_update_focus()?;
                             let i = Section::ALL.iter().position(|x| *x == self.section).unwrap_or(0);
                             let n = Section::ALL.len();
                             let next = if vk == VK_UP { (i + n - 1) % n } else { (i + 1) % n };
@@ -1902,6 +2510,7 @@ impl Settings {
                 // Typing goes to the search, wherever the focus was.
                 WM_CHAR => {
                     if self.search.character(wp.0 as u16) {
+                        self.clear_update_focus()?;
                         self.searching = true;
                         self.searched(gfx)?;
                     }
@@ -2086,5 +2695,46 @@ mod tests {
         assert_eq!(search_direction(true, false), Some(-1.0));
         assert_eq!(search_direction(true, true), None);
         assert_eq!(search_direction(false, false), None);
+    }
+
+    #[test]
+    fn insert_update_row_expands_card_and_shifts_following_cards_without_overlap() {
+        let general = model::section_settings(Section::General, &Config::default());
+        let mut p = model::page(&general, 2, &|_| (160.0, 80.0));
+        let idx = p
+            .rows
+            .iter()
+            .position(|r| SETTINGS[r.setting].key == "check_updates")
+            .unwrap();
+        let before_h = p.height;
+        let before_cards = p.cards.clone();
+        let status_y = insert_update_row(&mut p, idx, 124.0);
+        assert!((status_y - (p.rows[idx].y + p.rows[idx].h)).abs() < 0.01);
+        assert!((p.height - (before_h + 124.0)).abs() < 0.01);
+        let last_card = p.cards.last().unwrap();
+        assert!((last_card.1 - (before_cards.last().unwrap().1 + 124.0)).abs() < 0.01);
+        assert!(status_y + 124.0 <= last_card.0 + last_card.1 + 0.01);
+
+        // Also when cards appear after the Updates card (e.g., search results).
+        let mixed: Vec<usize> = general
+            .into_iter()
+            .chain(model::section_settings(Section::Bar, &Config::default()))
+            .collect();
+        let mut p2 = model::page(&mixed, 2, &|_| (140.0, 80.0));
+        let idx2 = p2
+            .rows
+            .iter()
+            .position(|r| SETTINGS[r.setting].key == "check_updates")
+            .unwrap();
+        let status_y2 = insert_update_row(&mut p2, idx2, 90.0);
+        for (t, c) in p2.titles.iter().zip(&p2.cards) {
+            assert!((t.0 + TITLE_H - c.0).abs() < 0.01);
+        }
+        for pair in p2.cards.windows(2) {
+            assert!(pair[1].0 >= pair[0].0 + pair[0].1 + model::CARD_GAP - 0.01);
+        }
+        for r in p2.rows.iter().skip(idx2 + 1) {
+            assert!(r.y >= status_y2 + 90.0 - 0.01);
+        }
     }
 }

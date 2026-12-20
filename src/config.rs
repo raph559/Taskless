@@ -137,6 +137,9 @@ pub struct General {
     /// The apps pinned at the top of the Start panel, apart from the
     /// dock's ("shell:AppsFolder\<id>" mostly); pinned from the panel.
     pub start_pinned: Vec<String>,
+    /// Checks GitHub Releases at startup (at most every 6 hours) for a
+    /// newer version of Taskless.
+    pub check_updates: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -247,6 +250,12 @@ pub struct TopBar {
     /// Windows date and time pictures, e.g. "ddd d MMM" and "HH:mm".
     pub date_format: String,
     pub time_format: String,
+    /// Taskless's Clock & Calendar flyout panel when clicking the bar's
+    /// clock. Off: Windows's notification center (Win+N).
+    pub own_clock_panel: bool,
+    /// Optional world clocks displayed in the Clock & Calendar panel, e.g.
+    /// ["New York", "Tokyo"] or ["Paris=Romance Standard Time"].
+    pub world_clocks: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -317,6 +326,7 @@ impl Default for General {
             control_center_look: "tiles".into(),
             own_volume_osd: true,
             start_pinned: Vec::new(),
+            check_updates: true,
         }
     }
 }
@@ -357,6 +367,8 @@ impl Default for TopBar {
             stats_interval_ms: 1000,
             date_format: "ddd d MMM".into(),
             time_format: "HH:mm".into(),
+            own_clock_panel: true,
+            world_clocks: Vec::new(),
         }
     }
 }
@@ -683,6 +695,8 @@ pub fn changes(old: &Config, new: &Config) -> Changes {
     bar.tray = ot.tray.clone();
     bar.drag_window = ot.drag_window.clone();
     bar.stats_interval_ms = ot.stats_interval_ms;
+    bar.own_clock_panel = ot.own_clock_panel;
+    bar.world_clocks = ot.world_clocks.clone();
     let theme = old.theme != new.theme;
     let (og, ng) = (&old.general, &new.general);
     Changes {
@@ -758,6 +772,9 @@ pub const DEFAULT_FILE: &str = r##"# Taskless configuration. Saved changes apply
 # The apps pinned at the top of the Start panel (right click on an app
 # there to pin or unpin it).
 # start_pinned = []
+# Check GitHub Releases at startup (at most every 6 hours) for a newer
+# version of Taskless.
+# check_updates = true
 
 [alt_tab]
 # The window switcher on Alt+Tab: "cards", "icons", "stage", or "windows"
@@ -804,6 +821,12 @@ pub const DEFAULT_FILE: &str = r##"# Taskless configuration. Saved changes apply
 # stats_interval_ms = 1000
 # date_format = "ddd d MMM"
 # time_format = "HH:mm"
+# Taskless's Clock & Calendar panel on the top bar's clock; false:
+# Windows's notification center.
+# own_clock_panel = true
+# Optional world clocks in the clock panel, e.g. ["New York", "Tokyo"]
+# or ["Paris=Romance Standard Time"].
+# world_clocks = []
 
 [dock]
 # enabled = true
@@ -1189,5 +1212,42 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clock_panel_world_clocks_and_updates_defaults_and_fallbacks() {
+        let def = Config::default();
+        assert!(def.topbar.own_clock_panel);
+        assert!(def.topbar.world_clocks.is_empty());
+        assert!(def.general.check_updates);
+
+        // Partial sections preserve true defaults when omitted.
+        let (partial, err) = parse("[topbar]\nheight = 34\n[general]\nlocale = \"en-US\"\n");
+        assert_eq!(err, None);
+        assert!(partial.topbar.own_clock_panel);
+        assert!(partial.topbar.world_clocks.is_empty());
+        assert!(partial.general.check_updates);
+
+        // Explicit values parse and round-trip cleanly without rebuilding UI surfaces.
+        let (custom, err) = parse(
+            "[general]\ncheck_updates = false\n[topbar]\nown_clock_panel = false\nworld_clocks = [\"New York\", \"Tokyo\"]\n",
+        );
+        assert_eq!(err, None);
+        assert!(!custom.general.check_updates);
+        assert!(!custom.topbar.own_clock_panel);
+        assert_eq!(custom.topbar.world_clocks, ["New York", "Tokyo"]);
+        assert_eq!(changes(&def, &custom), Changes::default());
+        assert_eq!(parse(&toml::to_string(&custom).unwrap()), (custom, None));
+
+        // Bad types report an error and fall back cleanly to defaults.
+        for bad in [
+            "[topbar]\nown_clock_panel = \"yes\"\n",
+            "[topbar]\nworld_clocks = \"Tokyo\"\n",
+            "[general]\ncheck_updates = 1\n",
+        ] {
+            let (fallback, err) = parse(bad);
+            assert!(err.is_some(), "expected parse error for {bad:?}");
+            assert_eq!(fallback, Config::default());
+        }
     }
 }

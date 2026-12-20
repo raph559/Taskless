@@ -1,8 +1,9 @@
 //! Debug builds: pictures of a panel driven by a script, in a window far
 //! from every screen, beside a running Taskless and without its data.
 //!
-//! `taskless --shot start <step>...`, `--shot settings[:<section>]`, or
-//! `--shot hardware[:cpu|gpu|ram|net]`.
+//! `taskless --shot start <step>...`, `--shot settings[:<section>]`
+//! (`general-update` shows a simulated available release),
+//! `--shot hardware[:cpu|gpu|ram|net]`, or `--shot calendar`.
 //! `--shot speeds` times an animation at several speeds. `--shot icons`
 //! checks the icon keeper on the real desktop, for five seconds.
 //! Steps: `text:<typed>`, `key:[ctrl+][shift+]<name>`, `press:x,y`,
@@ -118,6 +119,7 @@ enum Panel {
     Start(Box<crate::start::StartPanel>),
     Settings(Box<crate::settings::Settings>),
     Hardware(Box<crate::hardware::HardwarePanel>, Box<crate::hardware::Data>),
+    Calendar(Box<crate::calendar::CalendarPanel>),
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -158,10 +160,37 @@ pub fn run(args: &[String]) -> Result<()> {
             )?))
         }
         ("settings", section) => {
-            let section = crate::settings_model::Section::parse(section).unwrap_or(crate::settings_model::Section::General);
-            Panel::Settings(Box::new(crate::settings::Settings::open(
-                &gfx, CLASS, &config, lang, section, None, false,
-            )?))
+            let lower = section.trim().to_ascii_lowercase();
+            let (sec, status, focus_updates) = if lower == "general-update" {
+                (
+                    crate::settings_model::Section::General,
+                    crate::updater::UpdateStatus::Available(crate::updater::demo_release(lang)),
+                    true,
+                )
+            } else {
+                (
+                    crate::settings_model::Section::parse(section)
+                        .unwrap_or(crate::settings_model::Section::General),
+                    crate::updater::UpdateStatus::Idle,
+                    false,
+                )
+            };
+            let mut win = crate::settings::Settings::open(
+                &gfx,
+                CLASS,
+                &config,
+                lang,
+                crate::settings::OpenOptions {
+                    section: sec,
+                    error: None,
+                    update_status: status,
+                    activate: false,
+                },
+            )?;
+            if focus_updates {
+                win.focus_updates(&gfx);
+            }
+            Panel::Settings(Box::new(win))
         }
         ("hardware", tab) => {
             let kind = match tab.to_ascii_lowercase().as_str() {
@@ -183,7 +212,19 @@ pub fn run(args: &[String]) -> Result<()> {
             )?;
             Panel::Hardware(Box::new(panel), Box::new(data))
         }
-        _ => return Err(Error::new(E_INVALIDARG, "start, settings, or hardware")),
+        ("calendar", _) => {
+            let data = crate::calendar::demo_data(lang);
+            let panel = crate::calendar::CalendarPanel::open(
+                &gfx,
+                CLASS,
+                &config,
+                lang,
+                POINT { x: 1840, y: 38 },
+                &data,
+            )?;
+            Panel::Calendar(Box::new(panel))
+        }
+        _ => return Err(Error::new(E_INVALIDARG, "start, settings, hardware, or calendar")),
     };
     pump(600);
     for step in &args[1..] {
@@ -200,6 +241,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     Panel::Start(p) => p.hwnd,
                     Panel::Settings(p) => p.hwnd,
                     Panel::Hardware(p, _) => p.hwnd,
+                    Panel::Calendar(p) => p.hwnd,
                 };
                 save(&gfx, hwnd, value)?;
                 println!("saved {value}");
@@ -209,7 +251,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     match &mut panel {
                         Panel::Start(p) => p.on_char(&gfx, unit)?,
                         Panel::Settings(p) => send(&gfx, (p, &mut config, lang), WM_CHAR, unit as usize, (0.0, 0.0)),
-                        Panel::Hardware(..) => {}
+                        Panel::Hardware(..) | Panel::Calendar(..) => {}
                     }
                 }
             }
@@ -225,6 +267,8 @@ pub fn run(args: &[String]) -> Result<()> {
                         "down" => vk = VK_DOWN,
                         "home" => vk = VK_HOME,
                         "end" => vk = VK_END,
+                        "pgup" | "pageup" => vk = VK_PRIOR,
+                        "pgdn" | "pagedown" => vk = VK_NEXT,
                         "back" => vk = VK_BACK,
                         "tab" => vk = VK_TAB,
                         "enter" => vk = VK_RETURN,
@@ -248,6 +292,13 @@ pub fn run(args: &[String]) -> Result<()> {
                     }
                     Panel::Hardware(p, data) => {
                         let _ = p.on_key(&gfx, vk, data)?;
+                    }
+                    Panel::Calendar(p) => {
+                        let mut keys = [0u8; 256];
+                        keys[VK_SHIFT.0 as usize] = if shift { 0x80 } else { 0 };
+                        unsafe { SetKeyboardState(&keys)? };
+                        let _ = p.on_key(&gfx, vk)?;
+                        unsafe { SetKeyboardState(&[0u8; 256])? };
                     }
                 }
             }
@@ -286,12 +337,32 @@ pub fn run(args: &[String]) -> Result<()> {
                         }
                     }
                 }
+                Panel::Calendar(p) => {
+                    if verb == "wheel" {
+                        let notches = value.parse::<i32>().unwrap_or(1);
+                        let delta: i16 = if notches >= 0 { -120 } else { 120 };
+                        for _ in 0..notches.unsigned_abs().min(24) {
+                            p.on_wheel(&gfx, delta)?;
+                        }
+                    } else {
+                        let (dx, dy) = pair();
+                        let (x, y) = p.window_point(dx, dy);
+                        match verb {
+                            "release" => {
+                                let _ = p.on_click(&gfx, x, y)?;
+                            }
+                            _ => p.on_mouse_move(&gfx, x, y)?,
+                        }
+                    }
+                }
             },
             _ => println!("unknown step {step}"),
         }
     }
-    if let Panel::Hardware(mut p, _) = panel {
-        p.destroy();
+    match panel {
+        Panel::Hardware(mut p, _) => p.destroy(),
+        Panel::Calendar(mut p) => p.destroy(),
+        _ => {}
     }
     Ok(())
 }
@@ -375,10 +446,18 @@ fn send(gfx: &Gfx, (p, config, lang): (&mut crate::settings::Settings, &mut Conf
     let s = p.scale();
     let at = ((y * s) as u32) << 16 | (x * s) as u32 & 0xFFFF;
     let (_, action) = p.handle(gfx, msg, WPARAM(wp), LPARAM(at as isize));
-    use crate::settings::Action::{Preview, Reset, Write};
+    use crate::settings::Action::{CheckUpdates, OpenUpdateUrl, Preview, Reset, Write};
     let (table, key, value) = match action {
         Some(Write { table, key, value } | Preview { table, key, value }) => (table, key, Some(value)),
         Some(Reset { table, key }) => (table, key, None),
+        Some(CheckUpdates) => {
+            println!("check_updates");
+            return;
+        }
+        Some(OpenUpdateUrl(url)) => {
+            println!("open_url = {url}");
+            return;
+        }
         _ => return,
     };
     println!("{table}.{key} = {value:?}");

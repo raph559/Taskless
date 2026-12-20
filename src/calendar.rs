@@ -42,7 +42,6 @@ use windows::core::*;
 use windows_numerics::Vector3;
 
 /// Duration of the panel's closing animation in milliseconds (scaled by `Motion::Panels`).
-#[allow(dead_code)]
 pub const CLOSE_MS: i64 = 120;
 
 const OPEN_MS: i64 = 190;
@@ -118,7 +117,6 @@ const VK_T: VIRTUAL_KEY = VIRTUAL_KEY(b'T' as u16);
 
 type Rect = (f32, f32, f32, f32);
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Date {
     pub year: i32,
@@ -145,7 +143,6 @@ impl Date {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldClock {
     pub label: String,
@@ -153,7 +150,6 @@ pub struct WorldClock {
     pub delta: String,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Data {
     pub time_text: String,
@@ -163,7 +159,6 @@ pub struct Data {
     pub world_clocks: Vec<WorldClock>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
@@ -873,7 +868,6 @@ fn format_system_date(st: &SYSTEMTIME, locale: &str, lang: Lang) -> String {
 }
 
 /// Reads current local system time and computes real DST-aware world clocks.
-#[allow(dead_code)]
 pub fn collect_data(locale: &str, time_format: &str, world_clocks: &[String], lang: Lang) -> Data {
     let utc = unsafe { GetSystemTime() };
     // Derive local time from the same UTC snapshot as world clocks to prevent minute-boundary skew.
@@ -1379,7 +1373,6 @@ fn span(ms: i64) -> windows::Foundation::TimeSpan {
 
 // CalendarPanel
 
-#[allow(dead_code)]
 pub struct CalendarPanel {
     pub hwnd: HWND,
     /// The window that had foreground focus before the panel opened.
@@ -1415,7 +1408,6 @@ pub struct CalendarPanel {
     _target: DesktopWindowTarget,
 }
 
-#[allow(dead_code)]
 impl CalendarPanel {
     pub fn open(
         gfx: &Gfx,
@@ -1765,6 +1757,7 @@ impl CalendarPanel {
     }
 
     /// Converts a panel point in DIPs into window client pixels.
+    #[cfg(debug_assertions)]
     pub fn window_point(&self, x_dip: f32, y_dip: f32) -> (i32, i32) {
         let m = self.px(SHADOW);
         (
@@ -2251,7 +2244,6 @@ impl CalendarPanel {
 }
 
 /// Deterministic dataset with 3 world clocks for off-screen `--shot calendar` previews.
-#[allow(dead_code)]
 #[cfg(any(debug_assertions, test))]
 pub fn demo_data(lang: Lang) -> Data {
     let today = Date {

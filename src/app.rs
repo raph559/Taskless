@@ -17,7 +17,7 @@ use crate::win::{self, x_lparam, y_lparam};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use taskless_monitor::Snapshot;
 use windows::Win32::Foundation::*;
@@ -106,6 +106,8 @@ const WM_APP_RADIOS: u32 = WM_APP + 28;
 /// The screens' brightness was read.
 const WM_APP_BRIGHTNESS: u32 = WM_APP + 29;
 const WM_APP_NEARBY: u32 = WM_APP + 30;
+/// Asynchronous GitHub release check completed.
+const WM_APP_UPDATE: u32 = WM_APP + 31;
 
 /// Follow the pressed icon by key: another window can open or close
 /// during a drag, shifting the indices on every screen.
@@ -302,6 +304,11 @@ const TIMER_SCALING: usize = 78;
 const TIMER_PLACEMENT: usize = 79;
 /// The hardware detail panel has faded out: destroyed.
 const TIMER_HARDWARE_GONE: usize = 80;
+/// The clock & calendar panel has faded out: destroyed.
+const TIMER_CALENDAR_GONE: usize = 81;
+/// One-shot automatic update check after startup.
+const TIMER_UPDATE_CHECK: usize = 82;
+const UPDATE_CHECK_DELAY_MS: u32 = 10_000;
 /// How long a Bluetooth device has to connect or disconnect.
 const BT_ANSWER: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long the failure stays said in its row.
@@ -699,6 +706,7 @@ const CMD_SHELL: u32 = 10_000;
 /// file's folder, the file selected.
 const CMD_MORE: u32 = 30;
 const CMD_LOCATION: u32 = 31;
+const CMD_UPDATE: u32 = 32;
 
 const CMD_OPEN: u32 = 1;
 const CMD_PIN: u32 = 2;
@@ -727,6 +735,7 @@ const ICON_FORGET: char = '\u{E74D}';
 const ICON_CLOSE: char = '\u{E711}';
 const ICON_TASKMGR: char = '\u{E9D9}';
 const ICON_CONFIG: char = '\u{E713}';
+const ICON_UPDATE: char = '\u{E896}';
 const ICON_QUIT: char = '\u{E7E8}';
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -867,6 +876,13 @@ struct App {
     /// The hardware detail panel, and those fading out.
     hardware: Option<crate::hardware::HardwarePanel>,
     closing_hardware: Vec<crate::hardware::HardwarePanel>,
+    /// The clock & calendar panel, and those fading out.
+    calendar: Option<crate::calendar::CalendarPanel>,
+    closing_calendar: Vec<crate::calendar::CalendarPanel>,
+    /// Built-in GitHub release update check state and delivery channel.
+    update_status: crate::updater::UpdateStatus,
+    update_tx: Sender<crate::updater::CheckResult>,
+    update_rx: Receiver<crate::updater::CheckResult>,
     /// The default sound output and the media session (for the Control
     /// Center and the bar's sound icon).
     output: Option<crate::shell::media::Output>,
@@ -1155,6 +1171,7 @@ impl App {
         let host = win::create_host_window(HOST_CLASS)?;
         HOST.with(|h| h.set(host.0 as isize));
         let (tx, stats) = channel();
+        let (update_tx, update_rx) = channel();
         let host_raw = host.0 as isize;
         let monitor = taskless_monitor::spawn(
             Duration::from_millis(config.topbar.stats_interval_ms),
@@ -1243,6 +1260,11 @@ impl App {
             closing_controls: Vec::new(),
             hardware: None,
             closing_hardware: Vec::new(),
+            calendar: None,
+            closing_calendar: Vec::new(),
+            update_status: crate::updater::UpdateStatus::Idle,
+            update_tx,
+            update_rx,
             output: None,
             media: None,
             radios: None,
@@ -1389,6 +1411,14 @@ impl App {
         }
         if self.config.general.own_start_menu || self.search_hotkey {
             unsafe { SetTimer(Some(self.host), TIMER_START_PRELOAD, 8000, None) };
+        }
+        if self.config.general.check_updates
+            && crate::updater::should_auto_check(
+                self.state.last_update_check,
+                crate::updater::now_unix(),
+            )
+        {
+            unsafe { SetTimer(Some(self.host), TIMER_UPDATE_CHECK, UPDATE_CHECK_DELAY_MS, None) };
         }
         // Debug builds, TASKLESS_DEMO_LAUNCH=<exe>: that app is launched
         // 3 s after start as by a dock click, to see its window come out
@@ -2129,6 +2159,29 @@ impl App {
             });
             if !on_ours {
                 self.close_hardware(false);
+            }
+        }
+        if what == PRESS && self.calendar.is_some() {
+            let on_ours = self.calendar.as_ref().is_some_and(|c| {
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(c.hwnd, &mut r) }.is_ok()
+                    && pt.x >= r.left
+                    && pt.x < r.right
+                    && pt.y >= r.top
+                    && pt.y < r.bottom
+            }) || self.bars.iter().any(|b| {
+                let mut c = pt;
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(b.hwnd, &mut r) }.is_ok()
+                    && pt.x >= r.left
+                    && pt.x < r.right
+                    && pt.y >= r.top
+                    && pt.y < r.bottom
+                    && unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(b.hwnd, &mut c) }.as_bool()
+                    && b.zone_at(c.x, c.y) == Some(Zone::Clock)
+            });
+            if !on_ours {
+                self.close_calendar(false);
             }
         }
         // Start does not take focus from its submenus. Dismiss them on an
@@ -3251,6 +3304,8 @@ impl App {
             || self.control.as_ref().is_some_and(|c| c.hwnd == hwnd)
             || self.hardware.as_ref().is_some_and(|h| h.hwnd == hwnd)
             || self.closing_hardware.iter().any(|h| h.hwnd == hwnd)
+            || self.calendar.as_ref().is_some_and(|c| c.hwnd == hwnd)
+            || self.closing_calendar.iter().any(|c| c.hwnd == hwnd)
             || self.osd.as_ref().is_some_and(|o| o.hwnd == hwnd)
             || self.settings.as_ref().is_some_and(|s| s.hwnd == hwnd)
             || self.switcher.as_ref().is_some_and(|s| s.hwnd == hwnd)
@@ -3406,6 +3461,15 @@ impl App {
                 hw.set_interval_ms(self.config.topbar.stats_interval_ms);
             }
         }
+        if !self.config.topbar.own_clock_panel {
+            self.close_calendar(false);
+        } else if self.calendar.is_some()
+            && (old.topbar.world_clocks != self.config.topbar.world_clocks
+                || old.topbar.time_format != self.config.topbar.time_format
+                || old.general.locale != self.config.general.locale)
+        {
+            self.refresh_calendar();
+        }
         self.apply_taskbar_setting();
         if login_changed {
             crate::shell::autostart::sync(self.config.general.start_at_login);
@@ -3519,6 +3583,7 @@ impl App {
     fn rebuild(&mut self, reason: Rebuild) {
         self.close_search(true);
         self.close_hardware(false);
+        self.close_calendar(false);
         if reason == Rebuild::Displays {
             self.close_switcher(true);
             self.stills.clear();
@@ -3589,6 +3654,12 @@ impl App {
         }
         for mut h in self.closing_hardware.drain(..) {
             h.destroy();
+        }
+        if let Some(mut c) = self.calendar.take() {
+            c.destroy();
+        }
+        for mut c in self.closing_calendar.drain(..) {
+            c.destroy();
         }
         if let Some(m) = &self.monitor {
             m.set_details(false);
@@ -4411,6 +4482,12 @@ impl App {
                     }
                     done(0)
                 }
+                WM_APP_UPDATE => {
+                    if let Some(result) = self.update_rx.try_iter().last() {
+                        self.finish_update_check(result);
+                    }
+                    done(0)
+                }
                 WM_APP_MEDIA => {
                     if let Some(state) = self.media.as_ref().and_then(|m| m.latest()) {
                         self.now_playing = state;
@@ -4540,6 +4617,7 @@ impl App {
                         TIMER_CLOCK => {
                             self.match_bars(true);
                             self.render_bars();
+                            self.refresh_calendar();
                             self.schedule_clock();
                         }
                         TIMER_REBUILD => {
@@ -4668,6 +4746,27 @@ impl App {
                             }
                             for mut h in self.closing_hardware.drain(..) {
                                 h.destroy();
+                            }
+                        }
+                        TIMER_CALENDAR_GONE => {
+                            unsafe {
+                                let _ = KillTimer(Some(self.host), TIMER_CALENDAR_GONE);
+                            }
+                            for mut c in self.closing_calendar.drain(..) {
+                                c.destroy();
+                            }
+                        }
+                        TIMER_UPDATE_CHECK => {
+                            unsafe {
+                                let _ = KillTimer(Some(self.host), TIMER_UPDATE_CHECK);
+                            }
+                            if self.config.general.check_updates
+                                && crate::updater::should_auto_check(
+                                    self.state.last_update_check,
+                                    crate::updater::now_unix(),
+                                )
+                            {
+                                self.start_update_check(false);
                             }
                         }
                         #[cfg(debug_assertions)]
@@ -5011,6 +5110,9 @@ impl App {
         if self.hardware.as_ref().is_some_and(|h| h.hwnd == hwnd) {
             return self.handle_hardware(msg, wp, lp);
         }
+        if self.calendar.as_ref().is_some_and(|c| c.hwnd == hwnd) {
+            return self.handle_calendar(msg, wp, lp);
+        }
         if self.peek.as_ref().is_some_and(|p| p.hwnd == hwnd) {
             return self.handle_peek(msg, lp);
         }
@@ -5240,6 +5342,7 @@ impl App {
         why: &str,
     ) {
         self.close_hardware(false);
+        self.close_calendar(false);
         let key = monitor.0 as isize;
         let was_away = self.fullscreen.contains_key(&key);
         self.fullscreen.insert(key, window);
@@ -5446,6 +5549,9 @@ impl App {
                         .pill_anchor(x)
                         .unwrap_or_else(|| self.bars[i].zone_centre(Zone::Stat(kind)));
                     self.toggle_hardware(stat_kind_to_hardware(kind), anchor);
+                } else if zone == Some(Zone::Clock) && self.config.topbar.own_clock_panel {
+                    let anchor = self.bars[i].zone_centre(Zone::Clock);
+                    self.toggle_calendar(anchor);
                 } else {
                     self.click_bar_zone(zone);
                 }
@@ -5467,6 +5573,7 @@ impl App {
                     let mut at = self.bars[i].zone_point(zone);
                     at.x += (10.0 * self.bars[i].scale()) as i32;
                     self.close_control();
+                    self.close_calendar(false);
                     self.open_menu(items, at, crate::menu::Placement::BelowCentre, MenuContext::Status(choices));
                 }
                 _ => {}
@@ -7158,8 +7265,12 @@ impl App {
         if let Some(gather) = self.gather_menu() {
             items.push(gather);
         }
+        items.push(Item::new(CMD_CONFIG, t("config")).with_icon(ICON_CONFIG));
+        if let crate::updater::UpdateStatus::Available(info) = &self.update_status {
+            let label = bar_menu_update_label(&info.version, self.lang);
+            items.push(Item::new(CMD_UPDATE, &label).with_icon(ICON_UPDATE));
+        }
         items.extend([
-            Item::new(CMD_CONFIG, t("config")).with_icon(ICON_CONFIG),
             Item::separator(),
             Item::new(CMD_QUIT, t("quit")).with_icon(ICON_QUIT),
         ]);
@@ -7520,6 +7631,7 @@ impl App {
             return;
         };
         self.close_hardware(false);
+        self.close_calendar(false);
         // The icons in the model's order (the icons style groups an app's
         // windows).
         let icons = model
@@ -8267,6 +8379,7 @@ impl App {
         };
         self.close_menu(false);
         self.close_hardware(false);
+        self.close_calendar(false);
         self.close_peek();
         // The hidden tray icons come as a small grid of images, as on
         // Windows; everything else is a list.
@@ -8405,6 +8518,7 @@ impl App {
         }
         self.close_menu(false);
         self.close_hardware(false);
+        self.close_calendar(false);
         self.close_peek();
         self.start_files_query.clear();
         match crate::start::StartPanel::open(
@@ -8904,6 +9018,7 @@ impl App {
         self.close_menu(false);
         self.close_start(false);
         self.close_hardware(false);
+        self.close_calendar(false);
         // The panel shows the volume: the indicator goes.
         if let Some(o) = self.osd.as_mut() {
             let _ = o.hide(&self.gfx);
@@ -9437,10 +9552,12 @@ impl App {
             .hardware
             .as_ref()
             .map(|h| h.previous)
+            .or_else(|| self.calendar.as_ref().map(|c| c.previous))
             .or_else(|| self.search.as_ref().map(|p| p.previous))
             .or_else(|| self.start.as_ref().map(|p| p.previous))
             .or_else(|| self.menu.as_ref().map(|(m, _)| m.previous));
         self.retire_hardware();
+        self.close_calendar(false);
         self.close_control();
         self.close_menu(false);
         self.close_start(false);
@@ -9594,6 +9711,234 @@ impl App {
             self.hardware_action(a);
         }
         done
+    }
+
+    fn calendar_data(&self) -> crate::calendar::Data {
+        crate::calendar::collect_data(
+            &self.locale,
+            &self.config.topbar.time_format,
+            &self.config.topbar.world_clocks,
+            self.lang,
+        )
+    }
+
+    fn refresh_calendar(&mut self) {
+        if self.calendar.is_none() {
+            return;
+        }
+        let data = self.calendar_data();
+        if let Some(cal) = self.calendar.as_mut()
+            && let Err(e) = cal.update(&self.gfx, &data)
+        {
+            crate::log!("calendar panel: {e}");
+            self.close_calendar(false);
+        }
+    }
+
+    fn toggle_calendar(&mut self, anchor: POINT) {
+        self.abort_dock_drag();
+        if self.calendar.is_some() {
+            self.close_calendar(true);
+            return;
+        }
+        let inherited_previous = self
+            .hardware
+            .as_ref()
+            .map(|h| h.previous)
+            .or_else(|| self.search.as_ref().map(|p| p.previous))
+            .or_else(|| self.start.as_ref().map(|p| p.previous))
+            .or_else(|| self.menu.as_ref().map(|(m, _)| m.previous));
+        self.close_hardware(false);
+        self.close_control();
+        self.close_menu(false);
+        self.close_start(false);
+        self.close_search(false);
+        self.close_peek();
+        let data = self.calendar_data();
+        match crate::calendar::CalendarPanel::open(
+            &self.gfx,
+            SURFACE_CLASS,
+            &self.config,
+            self.lang,
+            anchor,
+            &data,
+        ) {
+            Ok(mut cal) => {
+                if let Some(prev) = inherited_previous
+                    && !prev.is_invalid()
+                    && !self.is_own_window(prev)
+                {
+                    cal.previous = prev;
+                }
+                self.calendar = Some(cal);
+            }
+            Err(e) => crate::log!("calendar panel: {e}"),
+        }
+    }
+
+    pub(super) fn close_calendar(&mut self, restore_focus: bool) {
+        let Some(mut c) = self.calendar.take() else {
+            return;
+        };
+        let previous = c.previous;
+        match c.close(&self.gfx) {
+            Ok(()) => {
+                self.closing_calendar.push(c);
+                unsafe {
+                    SetTimer(
+                        Some(self.host),
+                        TIMER_CALENDAR_GONE,
+                        Motion::Panels.wait(crate::calendar::CLOSE_MS as u64) + 30,
+                        None,
+                    );
+                }
+            }
+            Err(_) => c.destroy(),
+        }
+        if restore_focus && !previous.is_invalid() && !self.is_own_window(previous) {
+            unsafe {
+                let _ = SetForegroundWindow(previous);
+            }
+        }
+    }
+
+    fn calendar_action(&mut self, action: crate::calendar::Action) {
+        use crate::calendar::Action;
+        match action {
+            Action::None => {}
+            Action::OpenNotifications => {
+                self.close_calendar(false);
+                apps::win_shortcut(Some(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(b'N' as u16),
+                ));
+            }
+            Action::OpenDateTimeSettings => {
+                self.close_calendar(false);
+                let ok = apps::try_launch("ms-settings:dateandtime");
+                crate::log!(
+                    "calendar panel: Date & time settings -> {}",
+                    if ok { "ok" } else { "refused" }
+                );
+            }
+            Action::Close => self.close_calendar(true),
+        }
+    }
+
+    fn handle_calendar(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Outcome> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+        let (x, y) = (x_lparam(lp), y_lparam(lp));
+        let done = Some(Outcome::Done(LRESULT(0)));
+        let action = match msg {
+            WM_MOUSEACTIVATE => return Some(Outcome::Done(LRESULT(MA_ACTIVATE as isize))),
+            WM_MOUSEMOVE => {
+                if let Some(cal) = self.calendar.as_mut()
+                    && let Err(e) = cal.on_mouse_move(&self.gfx, x, y)
+                {
+                    crate::log!("calendar panel: {e}");
+                }
+                None
+            }
+            WM_MOUSELEAVE => {
+                if let Some(cal) = self.calendar.as_mut()
+                    && let Err(e) = cal.on_mouse_leave(&self.gfx)
+                {
+                    crate::log!("calendar panel: {e}");
+                }
+                None
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
+                if let Some(cal) = self.calendar.as_mut()
+                    && let Err(e) = cal.on_wheel(&self.gfx, delta)
+                {
+                    crate::log!("calendar panel: {e}");
+                }
+                None
+            }
+            WM_LBUTTONUP => self.calendar.as_mut().and_then(|cal| {
+                match cal.on_click(&self.gfx, x, y) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        crate::log!("calendar panel: {e}");
+                        None
+                    }
+                }
+            }),
+            WM_KEYDOWN => {
+                let vk = VIRTUAL_KEY(wp.0 as u16);
+                self.calendar.as_mut().and_then(|cal| {
+                    match cal.on_key(&self.gfx, vk) {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            crate::log!("calendar panel: {e}");
+                            None
+                        }
+                    }
+                })
+            }
+            WM_ACTIVATE if wp.0 & 0xFFFF == WA_INACTIVE as usize => {
+                self.close_calendar(false);
+                None
+            }
+            _ => return None,
+        };
+        if let Some(a) = action {
+            self.calendar_action(a);
+        }
+        done
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if matches!(self.update_status, crate::updater::UpdateStatus::Checking) {
+            return;
+        }
+        crate::log!(
+            "updater: checking GitHub Releases ({})",
+            if manual { "manual" } else { "auto" }
+        );
+        self.update_status = crate::updater::UpdateStatus::Checking;
+        if let Some(s) = self.settings.as_mut() {
+            s.set_update_status(&self.gfx, self.update_status.clone());
+        }
+        let tx = self.update_tx.clone();
+        let host_raw = self.host.0 as isize;
+        crate::updater::check_async(move |result| {
+            if tx.send(result).is_ok() {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(host_raw as _)),
+                        WM_APP_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+    }
+
+    fn finish_update_check(&mut self, result: crate::updater::CheckResult) {
+        self.state.last_update_check = crate::updater::now_unix();
+        self.state.save();
+        match &result {
+            crate::updater::CheckResult::UpToDate { current } => {
+                crate::log!("updater: up to date (v{current})");
+            }
+            crate::updater::CheckResult::Available(info) => {
+                crate::log!(
+                    "updater: {} (v{}) available at {}",
+                    info.tag,
+                    info.version,
+                    info.release_url
+                );
+            }
+            crate::updater::CheckResult::Error(msg) => {
+                crate::log!("updater: check failed: {msg}");
+            }
+        }
+        self.update_status = result.into();
+        if let Some(s) = self.settings.as_mut() {
+            s.set_update_status(&self.gfx, self.update_status.clone());
+        }
     }
 
     fn handle_start(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Outcome> {
@@ -9846,9 +10191,12 @@ impl App {
             SETTINGS_CLASS,
             &self.config,
             self.lang,
-            section,
-            self.config_error.clone(),
-            activate,
+            crate::settings::OpenOptions {
+                section,
+                error: self.config_error.clone(),
+                update_status: self.update_status.clone(),
+                activate,
+            },
         ) {
             Ok(s) => {
                 let focused = unsafe { GetForegroundWindow() } == s.hwnd;
@@ -9917,6 +10265,10 @@ impl App {
                     crate::log!("settings: reset all, previous file kept as {}", backup.display());
                     self.write_settings(&values);
                 }
+            }
+            Some(crate::settings::Action::CheckUpdates) => self.start_update_check(true),
+            Some(crate::settings::Action::OpenUpdateUrl(url)) => {
+                let _ = crate::updater::open_url(&url);
             }
             None => {}
         }
@@ -9993,7 +10345,7 @@ impl App {
             dock.linger(1500);
         }
         // The settings window takes the focus itself.
-        self.close_menu(cmd != CMD_CONFIG);
+        self.close_menu(!matches!(cmd, CMD_CONFIG | CMD_UPDATE));
         if let MenuContext::Tray(keys) = &context {
             if let Some(key) = keys.get(cmd as usize - 1) {
                 self.click_tray_key(*key, false, cell);
@@ -10071,6 +10423,12 @@ impl App {
         }
         match cmd {
             CMD_CONFIG => self.open_settings(crate::settings_model::Section::General, true),
+            CMD_UPDATE => {
+                self.open_settings(crate::settings_model::Section::General, true);
+                if let Some(s) = self.settings.as_mut() {
+                    s.focus_updates(&self.gfx);
+                }
+            }
             CMD_TASKMGR => apps::launch("taskmgr.exe"),
             CMD_SEARCH => self.toggle_search(),
             CMD_GATHER => self.gather_windows(),
@@ -10884,6 +11242,14 @@ struct PendingSwitch {
     previous: Option<HWND>,
 }
 
+fn bar_menu_update_label(version: &str, lang: Lang) -> String {
+    let ver = version.trim_start_matches(['v', 'V']);
+    match lang {
+        Lang::Fr => format!("Mise à jour v{ver} disponible…"),
+        Lang::En => format!("Update v{ver} available…"),
+    }
+}
+
 fn stat_kind_to_hardware(kind: topbar::StatKind) -> crate::hardware::Kind {
     match kind {
         topbar::StatKind::Cpu => crate::hardware::Kind::Cpu,
@@ -11554,5 +11920,47 @@ mod tests {
         // Closing Start waits for an active dock drag to finish before DestroyWindow.
         assert!(defer_start_destroy(true));
         assert!(!defer_start_destroy(false));
+    }
+
+    #[test]
+    fn bar_menu_update_label_and_status_conversion() {
+        use crate::format::Lang;
+        use crate::updater::{CheckResult, ReleaseInfo, UpdateStatus};
+
+        assert_eq!(
+            super::bar_menu_update_label("0.3.0", Lang::Fr),
+            "Mise à jour v0.3.0 disponible…"
+        );
+        assert_eq!(
+            super::bar_menu_update_label("v0.3.0", Lang::En),
+            "Update v0.3.0 available…"
+        );
+
+        assert_eq!(UpdateStatus::default(), UpdateStatus::Idle);
+        let up_to_date: UpdateStatus = CheckResult::UpToDate {
+            current: "0.2.1".into(),
+        }
+        .into();
+        assert_eq!(
+            up_to_date,
+            UpdateStatus::UpToDate {
+                current: "0.2.1".into()
+            }
+        );
+
+        let info = ReleaseInfo {
+            version: "0.3.0".into(),
+            tag: "v0.3.0".into(),
+            release_url: "https://github.com/raph559/Taskless/releases/tag/v0.3.0".into(),
+            installer_url: None,
+            installer_size: None,
+            summary: "Summary".into(),
+        };
+        assert_eq!(info.download_url(), info.release_url);
+        let avail: UpdateStatus = CheckResult::Available(info.clone()).into();
+        assert_eq!(avail, UpdateStatus::Available(info));
+
+        let err: UpdateStatus = CheckResult::Error("timeout".into()).into();
+        assert_eq!(err, UpdateStatus::Error("timeout".into()));
     }
 }
