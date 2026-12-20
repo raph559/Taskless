@@ -18,6 +18,7 @@ use crate::dock_model::{Item, Kind};
 use crate::format::Lang;
 use crate::gfx::{self, Edge, Gfx, Glass, GlassStyle, v2, v3};
 use crate::icon::{self, IconImage};
+use crate::motion::Motion;
 use crate::shell::appbar;
 use crate::win::{self, Monitor};
 use std::collections::HashMap;
@@ -633,7 +634,7 @@ impl Dock {
                 SetTimer(
                     Some(self.hwnd),
                     TIMER_FULLSCREEN,
-                    crate::gfx::anim_ms(SLIDE_OUT_MS as u64) + 40,
+                    Motion::Dock.wait(SLIDE_OUT_MS as u64) + 40,
                     None,
                 );
             }
@@ -663,9 +664,7 @@ impl Dock {
         };
         let anim = gfx.compositor.CreateScalarKeyFrameAnimation()?;
         anim.InsertKeyFrameWithEasingFunction(1.0, to, &gfx.ease()?)?;
-        anim.SetDuration(windows::Foundation::TimeSpan {
-            Duration: ms * 10_000,
-        })?;
+        anim.SetDuration(Motion::Dock.span(ms))?;
         self.stage.StartAnimation(h!("Offset.Y"), &anim)
     }
 
@@ -726,7 +725,7 @@ impl Dock {
                     SetTimer(
                         Some(self.hwnd),
                         TIMER_LEAVING,
-                        crate::gfx::anim_ms(LAYOUT_MS.max(FORGET_MS) as u64) + 40,
+                        Motion::Icons.wait(LAYOUT_MS.max(FORGET_MS) as u64) + 40,
                         None,
                     );
                 }
@@ -1240,12 +1239,8 @@ impl Dock {
                 let anim = gfx.compositor.CreateScalarKeyFrameAnimation()?;
                 anim.InsertKeyFrame(0.0, 0.0)?;
                 anim.InsertKeyFrame(1.0, 1.0)?;
-                anim.SetDelayTime(windows::Foundation::TimeSpan {
-                    Duration: 80 * 10_000,
-                })?;
-                anim.SetDuration(windows::Foundation::TimeSpan {
-                    Duration: 140 * 10_000,
-                })?;
+                anim.SetDelayTime(Motion::Icons.span(80))?;
+                anim.SetDuration(Motion::Icons.span(140))?;
                 sprite.StartAnimation(h!("Opacity"), &anim)
             };
             let _ = fade();
@@ -1295,9 +1290,7 @@ impl Dock {
         }
         let anim = gfx.compositor.CreateScalarKeyFrameAnimation()?;
         anim.InsertKeyFrameWithEasingFunction(1.0, to, &gfx.ease()?)?;
-        anim.SetDuration(windows::Foundation::TimeSpan {
-            Duration: LAYOUT_MS * 10_000,
-        })?;
+        anim.SetDuration(Motion::Icons.span(LAYOUT_MS))?;
         set.StartAnimation(&name, &anim)
     }
 
@@ -1311,15 +1304,11 @@ impl Dock {
         let (s0, s1) = if appear { (small, 1.0) } else { (1.0, small) };
         scale.InsertKeyFrame(0.0, v3s(s0))?;
         scale.InsertKeyFrameWithEasingFunction(1.0, v3s(s1), &gfx.ease()?)?;
-        scale.SetDuration(windows::Foundation::TimeSpan {
-            Duration: LAYOUT_MS * 10_000,
-        })?;
+        scale.SetDuration(Motion::Icons.span(LAYOUT_MS))?;
         let fade = c.CreateScalarKeyFrameAnimation()?;
         fade.InsertKeyFrame(0.0, from)?;
         fade.InsertKeyFrameWithEasingFunction(1.0, to, &gfx.ease()?)?;
-        fade.SetDuration(windows::Foundation::TimeSpan {
-            Duration: LAYOUT_MS * 10_000,
-        })?;
+        fade.SetDuration(Motion::Icons.span(LAYOUT_MS))?;
         container.StartAnimation(h!("Scale"), &scale)?;
         container.StartAnimation(h!("Opacity"), &fade)
     }
@@ -1332,18 +1321,14 @@ impl Dock {
         let ease = c.CreateCubicBezierEasingFunction(v2(0.25, 1.25), v2(0.45, 1.0))?;
         let anim = c.CreateScalarKeyFrameAnimation()?;
         anim.InsertKeyFrameWithEasingFunction(1.0, x, &ease)?;
-        anim.SetDuration(windows::Foundation::TimeSpan {
-            Duration: self.snap_ms.max(1) * 10_000,
-        })?;
+        anim.SetDuration(Motion::Icons.span(self.snap_ms.max(1)))?;
         self.props.StartAnimation(h!("PointerX"), &anim)
     }
 
     fn fade_amount(&self, gfx: &Gfx, to: f32, ms: i64) -> Result<()> {
         let anim = gfx.compositor.CreateScalarKeyFrameAnimation()?;
         anim.InsertKeyFrameWithEasingFunction(1.0, to, &gfx.ease()?)?;
-        anim.SetDuration(windows::Foundation::TimeSpan {
-            Duration: ms * 10_000,
-        })?;
+        anim.SetDuration(Motion::Icons.span(ms))?;
         self.props.StartAnimation(h!("Amount"), &anim)
     }
 
@@ -1443,20 +1428,20 @@ impl Dock {
             let in_out = c.CreateCubicBezierEasingFunction(v2(0.65, 0.0), v2(0.35, 1.0))?;
             let scale = c.CreateVector3KeyFrameAnimation()?;
             scale.InsertKeyFrameWithEasingFunction(1.0, v3xy(0.02, 0.6), &in_out)?;
-            scale.SetDuration(ms_span(HINT_TUCK_MS))?;
+            scale.SetDuration(Motion::Dock.span(HINT_TUCK_MS))?;
             hint.StartAnimation(h!("Scale"), &scale)?;
             fade.InsertExpressionKeyFrame(0.65, h!("this.StartingValue"))?;
             fade.InsertKeyFrameWithEasingFunction(1.0, 0.0, &in_out)?;
-            fade.SetDuration(ms_span(HINT_TUCK_MS))?;
+            fade.SetDuration(Motion::Dock.span(HINT_TUCK_MS))?;
         } else {
             if changed {
                 let scale = c.CreateVector3KeyFrameAnimation()?;
                 scale.InsertKeyFrameWithEasingFunction(1.0, v3xy(1.0, 1.0), &ease)?;
-                scale.SetDuration(ms_span(300.0))?;
+                scale.SetDuration(Motion::Dock.span(300))?;
                 hint.StartAnimation(h!("Scale"), &scale)?;
             }
             fade.InsertKeyFrameWithEasingFunction(1.0, level, &ease)?;
-            fade.SetDuration(ms_span(if tuck { 60.0 } else { 220.0 }))?;
+            fade.SetDuration(Motion::Dock.span(if tuck { 60 } else { 220 }))?;
         }
         hint.StartAnimation(h!("Opacity"), &fade)
     }
@@ -1648,7 +1633,7 @@ impl Dock {
             SetTimer(
                 Some(self.hwnd),
                 TIMER_SHRINK,
-                crate::gfx::anim_ms(LEAVE_MS as u64) + 40,
+                Motion::Icons.wait(LEAVE_MS as u64) + 40,
                 None,
             );
             if self.covered && !self.menu_open {
@@ -1767,7 +1752,7 @@ impl Dock {
                     SetTimer(
                         Some(self.hwnd),
                         TIMER_FULLSCREEN,
-                        crate::gfx::anim_ms(SLIDE_OUT_MS as u64) + 40,
+                        Motion::Dock.wait(SLIDE_OUT_MS as u64) + 40,
                         None,
                     );
                 }
@@ -1893,7 +1878,7 @@ impl Dock {
                 SetTimer(
                     Some(self.hwnd),
                     TIMER_SHRINK,
-                    crate::gfx::anim_ms(SLIDE_OUT_MS as u64) + 40,
+                    Motion::Dock.wait(SLIDE_OUT_MS as u64) + 40,
                     None,
                 );
             }
@@ -2009,9 +1994,7 @@ impl Dock {
             Y: size.Y / 2.0,
             Z: 0.0,
         })?;
-        let ms = |ms: i64| windows::Foundation::TimeSpan {
-            Duration: ms * 10_000,
-        };
+        let ms = |ms: i64| Motion::Icons.span(ms);
         let ease = gfx.ease()?;
         let jelly = c.CreateVector3KeyFrameAnimation()?;
         // Scale up briefly, then settle back to the original size.
@@ -2147,7 +2130,7 @@ impl Dock {
         let s = crate::fly::time_scale();
         let squash = c.CreateVector3KeyFrameAnimation()?;
         squash.InsertKeyFrameWithEasingFunction(1.0, v3xy(BRACED.0, BRACED.1), &gfx.ease()?)?;
-        squash.SetDuration(ms_span(BRACE_MS * s))?;
+        squash.SetDuration(flight_span(BRACE_MS * s))?;
         v.art.StartAnimation(h!("Scale"), &squash)
     }
 
@@ -2183,8 +2166,8 @@ impl Dock {
         for &(t, x, y) in &beats[1..] {
             jelly.InsertKeyFrameWithEasingFunction((t - start) / total, v3xy(x, y), &ease)?;
         }
-        jelly.SetDuration(ms_span(total))?;
-        jelly.SetDelayTime(ms_span(start))?;
+        jelly.SetDuration(flight_span(total))?;
+        jelly.SetDelayTime(flight_span(start))?;
         v.art.StartAnimation(h!("Scale"), &jelly)?;
 
         // Neighbouring icons bob in sequence as the window lands or leaves.
@@ -2202,8 +2185,8 @@ impl Dock {
             let bob = c.CreateScalarKeyFrameAnimation()?;
             bob.InsertKeyFrameWithEasingFunction(BOB_PEAK, lift, &ease)?;
             bob.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
-            bob.SetDuration(ms_span(BOB_MS * s))?;
-            bob.SetDelayTime(ms_span(impact + BOB_STEP_MS * s * d as f32))?;
+            bob.SetDuration(flight_span(BOB_MS * s))?;
+            bob.SetDelayTime(flight_span(impact + BOB_STEP_MS * s * d as f32))?;
             other.art.StartAnimation(h!("Offset.Y"), &bob)?;
         }
         Ok(())
@@ -2228,9 +2211,7 @@ impl Dock {
         ] {
             anim.InsertKeyFrameWithEasingFunction(t, y, &ease)?;
         }
-        anim.SetDuration(windows::Foundation::TimeSpan {
-            Duration: 1_100 * 10_000,
-        })?;
+        anim.SetDuration(Motion::Icons.span(1_100))?;
         v.art.StartAnimation(h!("Offset.Y"), &anim)
     }
 
@@ -2242,9 +2223,7 @@ impl Dock {
         };
         let c = &gfx.compositor;
         let ease = gfx.ease()?;
-        let span = windows::Foundation::TimeSpan {
-            Duration: 160 * 10_000,
-        };
+        let span = Motion::Icons.span(160);
         let rise = c.CreateScalarKeyFrameAnimation()?;
         rise.InsertKeyFrameWithEasingFunction(1.0, if on { -self.icon * 0.28 } else { 0.0 }, &ease)?;
         rise.SetDuration(span)?;
@@ -2269,7 +2248,7 @@ impl Dock {
             if let Some(v) = k.and_then(|k| self.visuals.get(&k)) {
                 let fade = c.CreateScalarKeyFrameAnimation()?;
                 fade.InsertKeyFrameWithEasingFunction(1.0, to, &ease)?;
-                fade.SetDuration(windows::Foundation::TimeSpan { Duration: 160 * 10_000 })?;
+                fade.SetDuration(Motion::Icons.span(160))?;
                 v.art.StartAnimation(h!("Opacity"), &fade)?;
             }
         }
@@ -2316,7 +2295,7 @@ impl Dock {
         v.SetOffset(v3(cx - d / 2.0, cy - d / 2.0))?;
         v.SetCenterPoint(v3(d / 2.0, d / 2.0))?;
         let ease = c.CreateCubicBezierEasingFunction(v2(0.2, 0.7), v2(0.3, 1.0))?;
-        let span = windows::Foundation::TimeSpan { Duration: PUFF_MS * 10_000 };
+        let span = Motion::Icons.span(PUFF_MS);
         let grow = c.CreateVector3KeyFrameAnimation()?;
         grow.InsertKeyFrame(0.0, v3s(0.55))?;
         grow.InsertKeyFrameWithEasingFunction(1.0, v3s(1.0), &ease)?;
@@ -2333,7 +2312,7 @@ impl Dock {
         self.layer.Children()?.InsertAtTop(&cloud)?;
         self.puffs.push(cloud);
         unsafe {
-            SetTimer(Some(self.hwnd), TIMER_PUFF, crate::gfx::anim_ms(PUFF_MS as u64 + 80), None);
+            SetTimer(Some(self.hwnd), TIMER_PUFF, Motion::Icons.wait(PUFF_MS as u64 + 80), None);
         }
         Ok(())
     }
@@ -2341,7 +2320,7 @@ impl Dock {
     pub fn forget_recent(&mut self, key: &str, dragged: bool) {
         self.departure = Some((key.to_owned(), Departure::Forget { dragged }));
         if dragged {
-            self.linger(u64::from(crate::gfx::anim_ms(FORGET_MS as u64)) + 80);
+            self.linger(u64::from(Motion::Icons.wait(FORGET_MS as u64)) + 80);
         }
     }
 
@@ -2352,7 +2331,7 @@ impl Dock {
         let c = &gfx.compositor;
         let lift = c.CreateCubicBezierEasingFunction(v2(0.18, 0.65), v2(0.32, 1.0))?;
         let exit = c.CreateCubicBezierEasingFunction(v2(0.38, 0.0), v2(0.62, 1.0))?;
-        let span = ms_span(FORGET_MS as f32);
+        let span = Motion::Icons.span(FORGET_MS);
         // Keep the rise independent of the shrink. The slot itself still
         // follows the live magnification and retains its exact X position.
         let centre = c.CreateExpressionAnimationWithExpression(h!(
@@ -2408,7 +2387,7 @@ impl Dock {
     fn vanish(&self, gfx: &Gfx, v: &ItemVisual) -> Result<()> {
         let c = &gfx.compositor;
         let ease = c.CreateCubicBezierEasingFunction(v2(0.4, 0.0), v2(0.6, 1.0))?;
-        let span = windows::Foundation::TimeSpan { Duration: VANISH_MS * 10_000 };
+        let span = Motion::Icons.span(VANISH_MS);
         let scale = c.CreateVector3KeyFrameAnimation()?;
         scale.InsertKeyFrameWithEasingFunction(1.0, v3s(0.3), &ease)?;
         scale.SetDuration(span)?;
@@ -2534,10 +2513,9 @@ fn v3xy(x: f32, y: f32) -> windows_numerics::Vector3 {
     windows_numerics::Vector3 { X: x, Y: y, Z: 1.0 }
 }
 
-fn ms_span(ms: f32) -> windows::Foundation::TimeSpan {
-    windows::Foundation::TimeSpan {
-        Duration: (ms.max(0.0) * 10_000.0) as i64,
-    }
+/// A length or a delay (ms) that goes with a window's flight.
+fn flight_span(ms: f32) -> windows::Foundation::TimeSpan {
+    Motion::Windows.length(std::time::Duration::from_secs_f32(ms.max(0.0) / 1000.0))
 }
 
 fn v3s(s: f32) -> windows_numerics::Vector3 {
@@ -2548,7 +2526,7 @@ fn v3s(s: f32) -> windows_numerics::Vector3 {
 const HINT_REST: f32 = 0.35;
 /// How long the hint takes to draw itself away as the dock comes up (the
 /// dock slides in over SLIDE_IN_MS).
-const HINT_TUCK_MS: f32 = 300.0;
+const HINT_TUCK_MS: i64 = 300;
 
 /// The hidden dock's hint: a thin white bar with a faint dark outline, so it
 /// reads on light and dark windows alike without drawing attention.

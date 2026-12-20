@@ -113,6 +113,20 @@ impl Line {
     }
 }
 
+impl Line {
+    /// The text alone: the field does not have the focus.
+    pub(crate) fn draw_text(&self, ctx: &ID2D1DeviceContext, (x, y, w, h): (f32, f32, f32, f32), color: Color) -> Result<()> {
+        unsafe {
+            ctx.PushAxisAlignedClip(&gfx::rect(x - 2.0, y, w + 4.0, h), D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        let drawn = gfx::draw_text(ctx, &self.block, x - self.scroll, y, color);
+        unsafe {
+            ctx.PopAxisAlignedClip();
+        }
+        drawn
+    }
+}
+
 /// The scroll that keeps the caret in a field `width` wide, moving as
 /// little as possible and leaving no gap after the text.
 pub(crate) fn scrolled(scroll: f32, caret: f32, text: f32, width: f32) -> f32 {

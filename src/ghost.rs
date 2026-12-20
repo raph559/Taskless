@@ -10,6 +10,7 @@
 
 use crate::config::Color;
 use crate::gfx::{self, Gfx, v2};
+use crate::motion::Motion;
 use crate::snapshot::Snapshot;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
@@ -143,9 +144,7 @@ pub struct Ghost {
 }
 
 fn timespan(d: Duration) -> TimeSpan {
-    TimeSpan {
-        Duration: (d.as_nanos() / 100) as i64,
-    }
+    Motion::Windows.length(d)
 }
 
 fn size_of(r: RECT) -> (i32, i32) {
@@ -413,7 +412,7 @@ impl Ghost {
     pub fn done(&self) -> bool {
         self.faded.load(Ordering::SeqCst)
             || self.played.is_some_and(|t| {
-                t.elapsed() >= Duration::from_millis(gfx::anim_ms(FADE.as_millis() as u64) as u64) + FADE_SAFETY
+                t.elapsed() >= Duration::from_millis(Motion::Windows.wait(FADE.as_millis() as u64) as u64) + FADE_SAFETY
             })
     }
 }

@@ -15,11 +15,11 @@
 //!   middle, its title above, its neighbours smaller and turned on each side.
 
 use crate::config::{Color, Config};
+use crate::motion::Motion;
 use crate::gfx::{self, Edge, Gfx, Glass, TextBlock, v2, v3};
 use crate::icon::IconImage;
 use crate::switcher_model::{self as model, Frame, Model, Placement, Style, size};
 use crate::switcher_stills::{Still, Stills};
-use windows::Foundation::TimeSpan;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
@@ -356,7 +356,7 @@ impl Switcher {
                             d.SetSize(v2(DOT * s, DOT * s))?;
                             d.SetOffset(v3(w / 2.0 - row * s / 2.0 + j as f32 * (DOT + DOT_GAP) * s, h + 7.0 * s))?;
                             d.SetOpacity(0.45)?;
-                            gfx.implicit(&d.cast()?, &["Opacity"], 150)?;
+                            gfx.implicit(&d.cast()?, &["Opacity"], Motion::AltTab.ms(150))?;
                             body.Children()?.InsertAtTop(&d)?;
                             dots.push(d);
                         }
@@ -386,7 +386,7 @@ impl Switcher {
                     body.Children()?.InsertAtTop(&ph)?;
                     placeholder = Some(ph);
                     still.SetOpacity(0.0)?;
-                    gfx.implicit(&still.cast()?, &["Opacity"], 160)?;
+                    gfx.implicit(&still.cast()?, &["Opacity"], Motion::AltTab.ms(160))?;
                     body.Children()?.InsertAtTop(&still)?;
                     rim(gfx, &body, w, h, radius, self.highlight)?;
                     // The app's icon over the still's bottom edge.
@@ -678,7 +678,7 @@ impl Switcher {
 
         let c = &gfx.compositor;
         let ease = gfx.ease()?;
-        let span = |ms: i64| TimeSpan { Duration: ms * 10_000 };
+        let span = |ms: i64| Motion::AltTab.span(ms);
         let fade = |ms: i64| -> Result<ScalarKeyFrameAnimation> {
             let a = c.CreateScalarKeyFrameAnimation()?;
             a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
@@ -775,7 +775,7 @@ impl Switcher {
         copy.SetOpacity(0.0)?;
         self.root.Children()?.InsertAtTop(&copy)?;
         let ease = gfx.ease()?;
-        let span = TimeSpan { Duration: COPY_MS * 10_000 };
+        let span = Motion::AltTab.span(COPY_MS);
         let grow = c.CreateVector3KeyFrameAnimation()?;
         grow.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 1.0, Y: 1.0, Z: 1.0 }, &ease)?;
         grow.SetDuration(span)?;
@@ -789,7 +789,7 @@ impl Switcher {
         // show again once the copy is gone.
         let gone = c.CreateScalarKeyFrameAnimation()?;
         gone.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
-        gone.SetDuration(TimeSpan { Duration: COPY_MS * 6 / 10 * 10_000 })?;
+        gone.SetDuration(Motion::AltTab.span(COPY_MS * 6 / 10))?;
         self.stage.StartAnimation(h!("Opacity"), &gone)?;
         if let Some(dim) = &self._dim {
             dim.frame.StartAnimation(h!("Opacity"), &gone)?;
@@ -805,7 +805,7 @@ impl Switcher {
             let gone = c.CreateScalarKeyFrameAnimation()?;
             gone.InsertKeyFrame(0.0, 1.0)?;
             gone.InsertKeyFrame(1.0, 0.0)?;
-            gone.SetDuration(TimeSpan { Duration: COPY_FADE_MS * 10_000 })?;
+            gone.SetDuration(Motion::AltTab.span(COPY_FADE_MS))?;
             copy.StartAnimation(h!("Opacity"), &gone)?;
         }
         Ok(())
@@ -817,8 +817,8 @@ impl Switcher {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.hwnd, false);
         }
         let root_v: Visual = self.root.cast()?;
-        gfx.implicit(&root_v, &["Opacity"], CLOSE_MS)?;
-        gfx.implicit(&self.stage.cast()?, &["Scale"], CLOSE_MS)?;
+        gfx.implicit(&root_v, &["Opacity"], Motion::AltTab.ms(CLOSE_MS))?;
+        gfx.implicit(&self.stage.cast()?, &["Scale"], Motion::AltTab.ms(CLOSE_MS))?;
         root_v.SetOpacity(0.0)?;
         self.stage.SetScale(Vector3 { X: 0.97, Y: 0.97, Z: 1.0 })
     }
@@ -857,9 +857,7 @@ fn springy(gfx: &Gfx, visual: &Visual, properties: &[&str], ms: i64) -> Result<(
     let collection = c.CreateImplicitAnimationCollection()?;
     let spring = c.CreateCubicBezierEasingFunction(v2(0.25, 1.0), v2(0.35, 1.12))?;
     let soft = gfx.ease()?;
-    let duration = windows::Foundation::TimeSpan {
-        Duration: ms * 10_000,
-    };
+    let duration = Motion::AltTab.span(ms);
     for p in properties {
         let target = HSTRING::from(*p);
         let (anim, ease): (KeyFrameAnimation, CompositionEasingFunction) = match *p {

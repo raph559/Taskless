@@ -121,10 +121,23 @@ pub enum Control {
         integer: bool,
         unit: &'static str,
     },
+    /// A slider for a kind of animation's speed, which follows the general
+    /// one until moved (`config::Speed`).
+    Speed,
     /// Several of these at once (a list setting), in this order.
     Chips(&'static [Opt]),
     /// Two presets and a chip for each display currently attached.
     Screens,
+}
+
+/// What a slider goes through.
+#[derive(Clone, Copy, Debug)]
+pub struct Range {
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub integer: bool,
+    pub unit: &'static str,
 }
 
 #[derive(Debug)]
@@ -135,8 +148,13 @@ pub struct Setting {
     label: [&'static str; 2],
     sub: Option<[&'static str; 2]>,
     pub control: Control,
-    /// Starts a new card.
-    pub card: bool,
+    /// Starts a new card, under this title.
+    pub title: Option<[&'static str; 2]>,
+    /// Other words people look for it with, in either language.
+    words: &'static str,
+    /// Whether it does anything with these settings. Left out of its page
+    /// otherwise.
+    needs: fn(&Config) -> bool,
     /// A picture of the chosen value under the control (Alt+Tab's style).
     pub preview: bool,
 }
@@ -156,7 +174,9 @@ const fn setting(
         label: [fr, en],
         sub: None,
         control,
-        card: false,
+        title: None,
+        words: "",
+        needs: |_| true,
         preview: false,
     }
 }
@@ -177,8 +197,18 @@ impl Setting {
         self
     }
 
-    const fn new_card(mut self) -> Self {
-        self.card = true;
+    const fn card(mut self, fr: &'static str, en: &'static str) -> Self {
+        self.title = Some([fr, en]);
+        self
+    }
+
+    const fn words(mut self, words: &'static str) -> Self {
+        self.words = words;
+        self
+    }
+
+    const fn needs(mut self, needs: fn(&Config) -> bool) -> Self {
+        self.needs = needs;
         self
     }
 
@@ -198,6 +228,15 @@ impl Setting {
 
     pub fn sub_label(&self, lang: Lang) -> Option<&'static str> {
         self.sub.map(|s| s[(lang != Lang::Fr) as usize])
+    }
+
+    /// A slider's range, steps and unit.
+    pub fn range(&self) -> Option<Range> {
+        match self.control {
+            Control::Slider { min, max, step, integer, unit } => Some(Range { min, max, step, integer, unit }),
+            Control::Speed => Some(Range { min: 0.0, max: 3.0, step: 0.25, integer: false, unit: "×" }),
+            _ => None,
+        }
     }
 
     /// The value shown, from the running config.
@@ -296,132 +335,308 @@ const EFFECTS: &[Opt] = &[
 use Control::{Chips, Choice, Toggle};
 use Section::{Animations, Bar, ControlCenter, Dock, General, Look, Switching};
 
+const fn speed(key: &'static str, fr: &'static str, en: &'static str) -> Setting {
+    setting(Animations, "animations", key, fr, en, Control::Speed)
+        .words("vitesse durée temps rapide lent accélérer ralentir speed duration time fast slow")
+}
+
 pub static SETTINGS: &[Setting] = &[
     // General
     setting(General, "general", "hide_native_taskbar",
         "Masquer la barre des tâches de Windows", "Hide the Windows taskbar", Toggle)
         .sub("Elle revient quand Taskless se ferme", "It comes back when Taskless exits")
-        .new_card(),
+        .words("cacher taskbar")
+        .card("Windows", "Windows"),
     setting(General, "general", "start_at_login",
-        "Lancer Taskless avec Windows", "Start Taskless with Windows", Toggle),
+        "Lancer Taskless avec Windows", "Start Taskless with Windows", Toggle)
+        .words("démarrage automatique ouverture session boot login startup autostart"),
     setting(General, "general", "manage_admin_windows",
         "Gérer les apps lancées en administrateur", "Manage apps run as administrator", Toggle)
         .sub("Windows demande une confirmation la première fois",
-            "Windows asks for confirmation the first time"),
+            "Windows asks for confirmation the first time")
+        .words("admin élevé gestionnaire des tâches elevated task manager"),
     setting(General, "general", "locale", "Langue", "Language", Choice(LOCALES))
         .sub("Des menus, des dates et des nombres", "Of menus, dates and numbers")
-        .new_card(),
+        .words("traduction format translation")
+        .card("Langue et affichage", "Language and display"),
     setting(General, "general", "renderer",
         "Dessin du texte et des icônes", "Text and icon drawing", Choice(RENDERERS))
-        .sub("Au prochain démarrage de Taskless", "From Taskless's next start"),
+        .sub("Au prochain démarrage de Taskless", "From Taskless's next start")
+        .words("rendu gpu cpu performance mémoire rendering memory"),
     // Dock
-    setting(Dock, "dock", "enabled", "Afficher le dock", "Show the dock", Toggle).new_card(),
+    setting(Dock, "dock", "enabled", "Afficher le dock", "Show the dock", Toggle)
+        .words("activer désactiver barre du bas enable disable bottom")
+        .card("Affichage", "Display"),
     setting(Dock, "dock", "auto_hide", "Visibilité", "Visibility", Choice(AUTO_HIDE))
         .sub("Caché : revient quand la souris touche le bas de l'écran",
-            "Hidden: comes back when the pointer touches the bottom edge"),
+            "Hidden: comes back when the pointer touches the bottom edge")
+        .words("masquer automatiquement auto-hide autohide apparition")
+        .needs(|c| c.dock.enabled),
+    setting(Dock, "dock", "hint", "Repère quand il est caché", "Hint while hidden", Toggle)
+        .sub("Une petite barre au bas de l'écran", "A small bar at the bottom edge")
+        .needs(|c| c.dock.enabled && c.dock.auto_hide != "never"),
     setting(Dock, "dock", "reserve_space",
         "Les fenêtres s'arrêtent au-dessus", "Windows stop above it", Toggle)
         .sub("Les fenêtres agrandies ne passent plus dessous",
-            "Maximized windows no longer go under it"),
-    setting(Dock, "dock", "hint", "Repère quand il est caché", "Hint while hidden", Toggle)
-        .sub("Une petite barre au bas de l'écran", "A small bar at the bottom edge"),
-    setting(Dock, "dock", "monitors", "Écrans", "Screens", Control::Screens),
+            "Maximized windows no longer go under it")
+        .words("réserver place espace maximiser reserve space maximize")
+        .needs(|c| c.dock.enabled),
+    setting(Dock, "dock", "monitors", "Écrans", "Screens", Control::Screens)
+        .words("moniteur principal secondaire monitor display")
+        .needs(|c| c.dock.enabled),
     setting(Dock, "dock", "icon_size", "Taille des icônes", "Icon size",
-        slider(24.0, 96.0, 1.0, true, "")).new_card(),
+        slider(24.0, 96.0, 1.0, true, ""))
+        .words("grand petit big small")
+        .needs(|c| c.dock.enabled)
+        .card("Taille et forme", "Size and shape"),
     setting(Dock, "dock", "magnification", "Grossissement", "Magnification",
         slider(1.0, 2.5, 0.05, false, "×"))
-        .sub("1 = aucun", "1 = none"),
+        .sub("1 = aucun", "1 = none")
+        .words("zoom agrandir survol hover")
+        .needs(|c| c.dock.enabled),
     setting(Dock, "dock", "magnification_spread", "Portée du grossissement",
         "Magnification reach", slider(0.6, 4.0, 0.1, false, ""))
-        .sub("En icônes de chaque côté", "In icons on each side"),
+        .sub("En icônes de chaque côté", "In icons on each side")
+        .words("zoom vague voisines wave")
+        .needs(|c| c.dock.enabled && c.dock.magnification > 1.0),
     setting(Dock, "dock", "magnification_snap",
         "Saute d'icône en icône", "Snap from icon to icon", Toggle)
-        .sub("Sinon, suit la souris", "Otherwise follows the pointer"),
+        .sub("Sinon, suit la souris", "Otherwise follows the pointer")
+        .words("zoom magnétique fluide")
+        .needs(|c| c.dock.enabled && c.dock.magnification > 1.0),
     setting(Dock, "dock", "margin_bottom", "Hauteur au-dessus du bord", "Height above the edge",
-        slider(0.0, 60.0, 1.0, true, "")),
+        slider(0.0, 60.0, 1.0, true, ""))
+        .words("marge espace position margin gap")
+        .needs(|c| c.dock.enabled),
     setting(Dock, "dock", "corner_radius", "Arrondi des coins", "Corner radius",
-        slider(0.0, 40.0, 1.0, true, "")),
-    setting(Dock, "dock", "start_button", "Bouton Démarrer", "Start button", Toggle).new_card(),
+        slider(0.0, 40.0, 1.0, true, ""))
+        .words("rond carré rounded square")
+        .needs(|c| c.dock.enabled),
+    setting(Dock, "dock", "start_button", "Bouton Démarrer", "Start button", Toggle)
+        .words("menu windows")
+        .needs(|c| c.dock.enabled)
+        .card("Contenu", "Contents"),
     setting(Dock, "dock", "show_recent", "Apps récentes", "Recent apps", Toggle)
-        .sub("Les dernières apps fermées", "The last apps you closed"),
+        .sub("Les dernières apps fermées", "The last apps you closed")
+        .words("historique history")
+        .needs(|c| c.dock.enabled),
     setting(Dock, "dock", "recent_max", "Nombre d'apps récentes", "Recent apps shown",
-        slider(1.0, 10.0, 1.0, true, "")),
-    setting(Dock, "dock", "show_trash", "Corbeille", "Recycle Bin", Toggle),
+        slider(1.0, 10.0, 1.0, true, ""))
+        .needs(|c| c.dock.enabled && c.dock.show_recent),
+    setting(Dock, "dock", "show_trash", "Corbeille", "Recycle Bin", Toggle)
+        .words("poubelle trash")
+        .needs(|c| c.dock.enabled),
     setting(Dock, "dock", "click_minimizes",
-        "Cliquer sur l'app active la réduit", "Clicking the active app minimizes it", Toggle),
+        "Cliquer sur l'app active la réduit", "Clicking the active app minimizes it", Toggle)
+        .words("clic minimiser souris mouse")
+        .needs(|c| c.dock.enabled)
+        .card("Clics", "Clicks"),
     // Top bar
-    setting(Bar, "topbar", "enabled", "Afficher la barre", "Show the bar", Toggle).new_card(),
-    setting(Bar, "topbar", "monitors", "Écrans", "Screens", Control::Screens),
+    setting(Bar, "topbar", "enabled", "Afficher la barre", "Show the bar", Toggle)
+        .words("activer désactiver enable disable")
+        .card("Affichage", "Display"),
     setting(Bar, "topbar", "reserve_space",
         "Les fenêtres s'arrêtent en dessous", "Windows stop below it", Toggle)
-        .sub("Les barres de titre restent accessibles", "Title bars stay reachable"),
+        .sub("Les barres de titre restent accessibles", "Title bars stay reachable")
+        .words("réserver place espace maximiser reserve space maximize")
+        .needs(|c| c.topbar.enabled),
+    setting(Bar, "topbar", "monitors", "Écrans", "Screens", Control::Screens)
+        .words("moniteur principal secondaire monitor display")
+        .needs(|c| c.topbar.enabled),
     setting(Bar, "topbar", "height", "Hauteur", "Height", slider(24.0, 48.0, 1.0, true, ""))
-        .new_card(),
+        .words("taille épaisseur size thickness")
+        .needs(|c| c.topbar.enabled)
+        .card("Taille", "Size"),
     setting(Bar, "topbar", "font_size", "Taille du texte", "Text size",
-        slider(10.0, 18.0, 0.5, false, "")),
+        slider(10.0, 18.0, 0.5, false, ""))
+        .words("police font")
+        .needs(|c| c.topbar.enabled),
     setting(Bar, "topbar", "show_active_app", "Nom de l'app active", "Active app name", Toggle)
-        .new_card(),
+        .words("titre fenêtre title window")
+        .needs(|c| c.topbar.enabled)
+        .card("Contenu", "Contents"),
     setting(Bar, "topbar", "tray", "Icônes des apps", "App icons", Choice(TRAY))
-        .sub("La zone de notification", "The notification area"),
-    setting(Bar, "topbar", "drag_window",
-        "Glisser la barre déplace la fenêtre", "Dragging the bar moves the window", Choice(DRAG)),
-    setting(Bar, "topbar", "modules", "Statistiques", "Stats", Chips(MODULES)).new_card(),
+        .sub("La zone de notification", "The notification area")
+        .words("systray tray barre d'état")
+        .needs(|c| c.topbar.enabled),
+    setting(Bar, "topbar", "modules", "Statistiques", "Stats", Chips(MODULES))
+        .words("température réseau cpu gpu ram performances temperature network")
+        .needs(|c| c.topbar.enabled),
     setting(Bar, "topbar", "stats_interval_ms", "Actualisation", "Refresh every",
-        slider(250.0, 5000.0, 250.0, true, " ms")),
+        slider(250.0, 5000.0, 250.0, true, " ms"))
+        .words("statistiques intervalle fréquence stats interval")
+        .needs(|c| c.topbar.enabled && !c.topbar.modules.is_empty()),
+    setting(Bar, "topbar", "drag_window",
+        "Glisser la barre déplace la fenêtre", "Dragging the bar moves the window", Choice(DRAG))
+        .words("souris bouger mouse move")
+        .needs(|c| c.topbar.enabled)
+        .card("Souris", "Mouse"),
     // Control Center
     setting(ControlCenter, "general", "own_control_center",
         "Centre de contrôle de Taskless", "Taskless's Control Center", Toggle)
         .sub("Icônes du son et des réglages de la barre", "The bar's sound and settings icons")
-        .new_card(),
+        .words("son wifi bluetooth luminosité musique paramètres rapides sound brightness music quick settings")
+        .card("Centre de contrôle", "Control Center"),
     setting(ControlCenter, "general", "control_center_look",
         "Forme", "Look", Choice(CONTROL_LOOKS))
-        .sub("Des tuiles de verre, ou un seul panneau", "Glass tiles, or one panel"),
+        .sub("Des tuiles de verre, ou un seul panneau", "Glass tiles, or one panel")
+        .words("style apparence")
+        .needs(|c| c.general.own_control_center),
     setting(ControlCenter, "general", "own_volume_osd",
         "Indicateur de volume de Taskless", "Taskless's volume indicator", Toggle)
         .sub("Avec les touches de volume, en haut à droite", "With the volume keys, at the top right")
-        .new_card(),
+        .words("son osd clavier sound keyboard")
+        .card("Volume", "Volume"),
     // Start and Alt+Tab
     setting(Switching, "general", "own_start_menu",
         "Menu Démarrer de Taskless", "Taskless's Start menu", Toggle)
         .sub("Bouton Démarrer et touche Windows", "Start button and Windows key")
-        .new_card(),
+        .words("start lanceur launcher")
+        .card("Menu Démarrer et recherche", "Start menu and search"),
     setting(Switching, "general", "search_shortcut", "Taskless Search", "Taskless Search", Toggle)
         .sub("Alt+Espace · Désactivez pour garder le menu de la fenêtre",
-            "Alt+Space · Turn off to keep the window menu"),
+            "Alt+Space · Turn off to keep the window menu")
+        .words("recherche raccourci clavier spotlight chercher shortcut find"),
     setting(Switching, "alt_tab", "style", "Alt+Tab", "Alt+Tab", Choice(ALT_TAB))
         .sub("Le sélecteur de fenêtres", "The window switcher")
+        .words("changer basculer fenêtre alttab switch")
         .preview()
-        .new_card(),
+        .card("Alt+Tab", "Alt+Tab"),
     // Animations
     setting(Animations, "general", "animation_speed",
-        "Vitesse des animations", "Animation speed", Choice(SPEEDS))
+        "Vitesse générale", "General speed", Choice(SPEEDS))
         .sub("2× : deux fois plus rapides", "2× is twice as fast")
-        .new_card(),
+        .words("animations durée temps rapide lent accélérer ralentir désactiver duration time fast slow disable")
+        .card("Toutes les animations", "All animations"),
     setting(Animations, "dock", "minimize_into_dock",
         "Les fenêtres volent vers le dock", "Windows fly into the dock", Toggle)
-        .sub("En se réduisant, en revenant et au lancement",
-            "When minimized, restored and launched"),
-    setting(Animations, "dock", "minimize_effect", "Effet", "Effect", Choice(EFFECTS)),
+        .sub("Sinon, Windows garde sa propre animation", "Otherwise Windows keeps its own animation")
+        .words("réduire minimiser replier repli ouvrir restaurer lancer minimize restore launch")
+        .card("Fenêtres", "Windows"),
+    setting(Animations, "dock", "minimize_effect", "Effet", "Effect", Choice(EFFECTS))
+        .words("génie réduire minimiser fenêtre genie minimize")
+        .needs(|c| c.dock.minimize_into_dock),
+    speed("windows", "Vitesse des fenêtres", "Window speed")
+        .sub("Réduction, retour et lancement", "Minimize, restore and launch")
+        .words("réduire minimiser replier repli ouvrir durée temps rapide lent accélérer duration time fast slow")
+        .needs(|c| c.dock.minimize_into_dock),
+    speed("dock", "Apparition du dock", "Dock coming up")
+        .sub("Quand il se montre et se cache", "As it shows and hides")
+        .words("vitesse barre du bas glisser masquer durée temps rapide accélérer speed slide hide duration")
+        .needs(|c| c.dock.enabled)
+        .card("Dock", "Dock"),
+    speed("icons", "Icônes du dock", "Dock icons")
+        .sub("Grossissement et rebond", "Magnification and bounce")
+        .needs(|c| c.dock.enabled),
     setting(Animations, "dock", "magnification_snap_ms",
         "Saut entre deux icônes", "Jump between icons", slider(0.0, 600.0, 10.0, true, " ms"))
-        .new_card(),
+        .words("grossissement zoom durée duration")
+        .needs(|c| c.dock.enabled && c.dock.magnification > 1.0 && c.dock.magnification_snap),
+    speed("start", "Menu Démarrer", "Start menu")
+        .sub("Et Taskless Search", "And Taskless Search")
+        .needs(|c| c.general.own_start_menu || c.general.search_shortcut)
+        .card("Menus et panneaux", "Menus and panels"),
+    speed("panels", "Panneaux et menus", "Panels and menus")
+        .sub("Centre de contrôle, aperçus", "Control Center, previews")
+        .words("vitesse volume clic droit durée temps rapide accélérer speed right click duration"),
+    speed("alt_tab", "Alt+Tab", "Alt+Tab").needs(|c| c.alt_tab.taskless()),
     // Appearance
     setting(Look, "dock", "glass", "Verre du dock", "Dock glass", Choice(GLASS))
         .sub("Réfraction : Windows 11 26H1 ou plus récent", "Refraction: Windows 11 26H1 or later")
-        .new_card(),
-    setting(Look, "topbar", "style", "Style de la barre", "Bar style", Choice(BAR_STYLES)),
+        .words("transparence flou thème couleur transparency blur theme color")
+        .needs(|c| c.dock.enabled)
+        .card("Verre", "Glass"),
+    setting(Look, "theme", "glass_highlight", "Reflets sur le verre", "Light on glass edges",
+        slider(0.0, 1.0, 0.05, false, ""))
+        .words("bordure lumière thème border theme"),
+    setting(Look, "topbar", "style", "Style de la barre", "Bar style", Choice(BAR_STYLES))
+        .words("capsules thème theme")
+        .needs(|c| c.topbar.enabled)
+        .card("Barre du haut", "Top bar"),
     setting(Look, "topbar", "adaptive_tint",
         "La barre prend la couleur de la fenêtre", "The bar takes the window's color", Toggle)
-        .sub("Elle se fond avec l'app en dessous", "It blends with the app below"),
-    setting(Look, "theme", "glass_highlight", "Reflets sur le verre", "Light on glass edges",
-        slider(0.0, 1.0, 0.05, false, "")),
+        .sub("Elle se fond avec l'app en dessous", "It blends with the app below")
+        .words("teinte thème tint theme")
+        .needs(|c| c.topbar.enabled),
 ];
 
-/// Indices into `SETTINGS` of a section's settings, in order.
-pub fn section_settings(section: Section) -> Vec<usize> {
+/// Indices into `SETTINGS` of a section's settings that do something with
+/// `config`, in order.
+pub fn section_settings(section: Section, config: &Config) -> Vec<usize> {
     (0..SETTINGS.len())
-        .filter(|&i| SETTINGS[i].section == section)
+        .filter(|&i| SETTINGS[i].section == section && (SETTINGS[i].needs)(config))
         .collect()
+}
+
+/// The first setting of the card setting `i` is on.
+pub fn card_of(i: usize) -> usize {
+    (0..=i).rev().find(|&k| SETTINGS[k].title.is_some()).unwrap_or(0)
+}
+
+/// The settings matching every word of `query`, card by card: the cards
+/// with a setting named so first. Both languages are looked through, and
+/// settings left out of their page are found too. What a setting's
+/// sub-line says counts only when nothing else matches.
+pub fn search(query: &str) -> Vec<usize> {
+    let words = |s: &str| -> Vec<String> {
+        crate::start::fold(s)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    // "la vitesse du dock": the small words say nothing.
+    const SMALL: &[&str] = &[
+        "l", "d", "le", "la", "les", "un", "une", "de", "du", "des", "et", "en", "a", "au", "aux", "the", "of", "an", "and", "to", "in",
+    ];
+    let mut typed = words(query);
+    if typed.iter().any(|w| !SMALL.contains(&w.as_str())) {
+        typed.retain(|w| !SMALL.contains(&w.as_str()));
+    }
+    let sought: Vec<String> = typed
+        .into_iter()
+        // "animations" finds "animation".
+        .map(|w| if w.chars().count() > 3 { w.trim_end_matches(['s', 'x']).to_string() } else { w })
+        .collect();
+    if sought.is_empty() {
+        return Vec::new();
+    }
+    let found_in = |text: &[String]| sought.iter().all(|q| text.iter().any(|w| w.starts_with(q.as_str())));
+    // How well it matches (0: by name), its card, itself.
+    let mut found: Vec<(u8, usize, usize)> = Vec::new();
+    for (i, s) in SETTINGS.iter().enumerate() {
+        let label = words(&s.label.join(" "));
+        let card = card_of(i);
+        let mut all = label.clone();
+        for text in SETTINGS[card].title.into_iter().flatten() {
+            all.extend(words(text));
+        }
+        all.extend(words(s.words));
+        all.extend([Lang::Fr, Lang::En].iter().flat_map(|l| words(s.section.name(*l))));
+        if let Control::Choice(opts) | Control::Chips(opts) = s.control {
+            all.extend(opts.iter().flat_map(|o| words(&format!("{} {}", o.fr, o.en))));
+        }
+        let rank = if found_in(&label) {
+            0
+        } else if found_in(&all) {
+            1
+        } else {
+            for text in s.sub.into_iter().flatten() {
+                all.extend(words(text));
+            }
+            if !found_in(&all) {
+                continue;
+            }
+            2
+        };
+        found.push((rank, card, i));
+    }
+    if found.iter().any(|f| f.0 < 2) {
+        found.retain(|f| f.0 < 2);
+    }
+    let named: Vec<usize> = found.iter().filter(|f| f.0 == 0).map(|f| f.1).collect();
+    found.sort_by_key(|&(_, card, i)| (!named.contains(&card), i));
+    found.into_iter().map(|f| f.2).collect()
 }
 
 // Window geometry, in DIPs.
@@ -438,6 +653,8 @@ pub const CARD_GAP: f32 = 16.0;
 const ROW_H: f32 = 46.0;
 const ROW_SUB_H: f32 = 60.0;
 const PAGE_TOP: f32 = 4.0;
+/// A card's title, above it.
+pub const TITLE_H: f32 = 26.0;
 const PAGE_BOTTOM: f32 = 24.0;
 pub const CHIP_W: f32 = 84.0;
 pub const CHIP_H: f32 = 28.0;
@@ -447,8 +664,12 @@ pub const CHIPS_LABEL_H: f32 = 40.0;
 /// The first line holds the two screen presets next to the label.
 pub const SCREENS_LABEL_H: f32 = 46.0;
 pub const SCREEN_COLUMNS: usize = 2;
+/// The search field, at the sidebar's top.
+pub const SEARCH_BOX: (f32, f32, f32, f32) = (10.0, 12.0, SIDEBAR_W - 20.0, 32.0);
+/// Where its text starts, from its left edge.
+pub const SEARCH_TEXT: f32 = 34.0;
 /// Sidebar entries.
-pub const SIDE_TOP: f32 = 50.0;
+pub const SIDE_TOP: f32 = 56.0;
 pub const SIDE_ROW: f32 = 36.0;
 pub const SIDE_X: f32 = 10.0;
 pub const SIDE_ITEM_H: f32 = 32.0;
@@ -482,6 +703,8 @@ pub struct PageLayout {
     pub rows: Vec<RowLayout>,
     /// Cards: top and height.
     pub cards: Vec<(f32, f32)>,
+    /// Each card's title: its top, and the setting that names it.
+    pub titles: Vec<(f32, usize)>,
     /// Full height of the page.
     pub height: f32,
 }
@@ -511,19 +734,24 @@ fn row_height(s: &Setting, stacked: bool, displays: usize) -> f32 {
     }
 }
 
-/// Lays out a section. `widths(i)` gives setting `i`'s text width (its
-/// label or sub-line, the wider) and its control's width, in DIPs: a
-/// control that does not fit beside its text goes under it.
-pub fn page(section: Section, displays: usize, widths: &dyn Fn(usize) -> (f32, f32)) -> PageLayout {
+/// Lays out `settings`, a card for those that share one in `SETTINGS`.
+/// `widths(i)` gives setting `i`'s text width (its label or sub-line, the
+/// wider) and its control's width, in DIPs: a control that does not fit
+/// beside its text goes under it.
+pub fn page(settings: &[usize], displays: usize, widths: &dyn Fn(usize) -> (f32, f32)) -> PageLayout {
     let mut rows = Vec::new();
     let mut cards: Vec<(f32, f32)> = Vec::new();
+    let mut titles: Vec<(f32, usize)> = Vec::new();
     let mut y = PAGE_TOP;
-    for i in section_settings(section) {
+    for &i in settings {
         let s = &SETTINGS[i];
-        if s.card || cards.is_empty() {
+        let card = card_of(i);
+        if titles.last().is_none_or(|t| t.1 != card) {
             if let Some(last) = cards.last() {
                 y = last.0 + last.1 + CARD_GAP;
             }
+            titles.push((y, card));
+            y += TITLE_H;
             cards.push((y, 0.0));
         }
         let (text, control) = widths(i);
@@ -543,6 +771,7 @@ pub fn page(section: Section, displays: usize, widths: &dyn Fn(usize) -> (f32, f
     PageLayout {
         rows,
         cards,
+        titles,
         height: y + PAGE_BOTTOM,
     }
 }
@@ -605,6 +834,15 @@ pub fn format_number(v: f64, step: f64, unit: &str, lang: Lang) -> String {
         s = s.replace('.', ",");
     }
     s + unit
+}
+
+/// A speed as the general one's choices name it: "Aucune", "1,5×", "2×".
+pub fn speed_name(v: f64, lang: Lang) -> String {
+    if v == 0.0 {
+        return if lang == Lang::Fr { "Aucune" } else { "Off" }.to_string();
+    }
+    let s = format!("{}×", round_to(v, 2));
+    if lang == Lang::Fr { s.replace('.', ",") } else { s }
 }
 
 pub fn number(v: &toml::Value) -> Option<f64> {
@@ -690,6 +928,7 @@ mod tests {
             match &s.control {
                 Control::Toggle => assert!(v.is_bool(), "{}", s.key),
                 Control::Slider { .. } => assert!(number(&v).is_some(), "{}", s.key),
+                Control::Speed => assert_eq!(v.as_str(), Some("auto")),
                 Control::Choice(opts) => {
                     assert!(
                         choice_index(opts, &v).is_some(),
@@ -729,6 +968,13 @@ mod tests {
                         assert!((back - v).abs() < 1e-4, "{} = {v} came back {back}", s.key);
                     }
                 }
+                Control::Speed => {
+                    let range = s.range().unwrap();
+                    for v in [range.min, 1.25, range.max] {
+                        assert_eq!(number(&round_trip(s, number_value(v, false))), Some(v));
+                    }
+                    assert!(s.is_default(&config::parse("").0));
+                }
                 _ => {}
             }
         }
@@ -745,6 +991,9 @@ mod tests {
         assert!((slider_fraction(24.0, 96.0, 60.0) - 0.5).abs() < 1e-9);
         assert_eq!(format_number(1.5, 0.05, "×", Lang::Fr), "1,50×");
         assert_eq!(format_number(300.0, 10.0, " ms", Lang::En), "300 ms");
+        assert_eq!(speed_name(2.0, Lang::Fr), "2×");
+        assert_eq!(speed_name(1.25, Lang::Fr), "1,25×");
+        assert_eq!(speed_name(0.0, Lang::En), "Off");
         assert_eq!(number_value(40.0, true).to_string().trim(), "40");
         assert_eq!(number_value(1.1, false).to_string().trim(), "1.1");
     }
@@ -762,9 +1011,10 @@ mod tests {
 
     #[test]
     fn a_wide_control_goes_under_its_text() {
-        let narrow = page(Section::Dock, 2, &|_| (100.0, 100.0));
+        let dock = section_settings(Section::Dock, &Config::default());
+        let narrow = page(&dock, 2, &|_| (100.0, 100.0));
         assert!(narrow.rows.iter().all(|r| !r.stacked));
-        let wide = page(Section::Dock, 2, &|_| (200.0, 300.0));
+        let wide = page(&dock, 2, &|_| (200.0, 300.0));
         assert!(wide.rows.iter().all(|r| r.stacked));
         assert!(wide.height > narrow.height);
     }
@@ -772,7 +1022,13 @@ mod tests {
     #[test]
     fn rows_stack_without_overlap() {
         for section in Section::ALL {
-            let p = page(section, 3, &|i| (100.0, 50.0 * (i % 8) as f32));
+            let shown = section_settings(section, &Config::default());
+            assert!(SETTINGS[shown[0]].title.is_some(), "{section:?} starts without a title");
+            let p = page(&shown, 3, &|i| (100.0, 50.0 * (i % 8) as f32));
+            assert_eq!(p.titles.len(), p.cards.len());
+            for (t, c) in p.titles.iter().zip(&p.cards) {
+                assert_eq!(t.0 + TITLE_H, c.0);
+            }
             assert!(!p.rows.is_empty(), "{section:?} is empty");
             for pair in p.rows.windows(2) {
                 assert!(pair[1].y >= pair[0].y + pair[0].h - 0.01);
@@ -803,6 +1059,58 @@ mod tests {
         let modules = SETTINGS.iter().find(|s| s.key == "modules").unwrap();
         c.topbar.modules.pop();
         assert!(!modules.is_default(&c));
+    }
+
+    #[test]
+    fn settings_are_found_by_the_words_people_use() {
+        let keys = |q: &str| -> Vec<&str> { search(q).into_iter().map(|i| SETTINGS[i].key).collect() };
+        // What it is called, without accents, in either language.
+        assert_eq!(keys("corbeille"), ["show_trash"]);
+        assert_eq!(keys("recycle bin"), ["show_trash"]);
+        assert_eq!(keys("ecrans"), ["monitors", "monitors"]);
+        // What it does, in other words.
+        assert!(keys("zoom").contains(&"magnification"));
+        assert!(keys("repli des fenêtres").contains(&"windows"));
+        assert!(keys("accélérer animation").contains(&"animation_speed"));
+        assert!(keys("apparition dock").contains(&"dock"));
+        // A choice's name.
+        assert_eq!(keys("génie")[0], "minimize_effect");
+        assert!(keys("").is_empty() && keys("  ").is_empty() && keys("qqqq").is_empty());
+        // Cards stay whole, the one with the setting named so first.
+        let alt = search("alt tab");
+        assert_eq!(SETTINGS[alt[0]].key, "style");
+        let cards: Vec<usize> = search("dock").into_iter().map(card_of).collect();
+        let mut once = cards.clone();
+        once.dedup();
+        let mut unique = once.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(once.len(), unique.len());
+    }
+
+    #[test]
+    fn settings_without_effect_leave_their_page() {
+        let shown = |c: &Config, s: Section| -> Vec<&str> {
+            section_settings(s, c).into_iter().map(|i| SETTINGS[i].key).collect()
+        };
+        let mut c = Config::default();
+        assert!(shown(&c, Section::Dock).contains(&"recent_max"));
+        assert!(shown(&c, Section::Animations).contains(&"windows"));
+        c.dock.show_recent = false;
+        c.dock.minimize_into_dock = false;
+        assert!(!shown(&c, Section::Dock).contains(&"recent_max"));
+        let animations = shown(&c, Section::Animations);
+        assert!(!animations.contains(&"windows") && !animations.contains(&"minimize_effect"));
+        assert!(animations.contains(&"minimize_into_dock"));
+        // Turned off, a part keeps the switch that brings it back.
+        c.dock.enabled = false;
+        c.topbar.enabled = false;
+        assert_eq!(shown(&c, Section::Dock), ["enabled"]);
+        assert_eq!(shown(&c, Section::Bar), ["enabled"]);
+        for section in Section::ALL {
+            assert!(!shown(&c, section).is_empty(), "{section:?}");
+        }
+        assert!(!search("corbeille").is_empty());
     }
 
     #[test]

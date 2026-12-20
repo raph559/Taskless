@@ -7,6 +7,7 @@
 //! change; the gauge's fill is a visual the compositor glides.
 
 use crate::config::{Color, Config};
+use crate::motion::Motion;
 use crate::gfx::{self, Edge, Gfx, Glass, v2, v3};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
@@ -100,7 +101,7 @@ impl VolumeOsd {
         fill.SetOffset(v3(m + tx, m + ty))?;
         fill.SetSize(v2(0.0, px(TRACK_H)))?;
         rounded(&fill)?;
-        gfx.implicit(&fill.cast()?, &["Size"], GLIDE_MS)?;
+        gfx.implicit(&fill.cast()?, &["Size"], Motion::Panels.ms(GLIDE_MS))?;
         root.Children()?.InsertAtTop(&fill)?;
 
         let glyph_format = gfx.text_format(&config.theme.icon_font, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?;
@@ -207,7 +208,7 @@ impl Drop for VolumeOsd {
 }
 
 fn span(ms: i64) -> windows::Foundation::TimeSpan {
-    windows::Foundation::TimeSpan { Duration: ms * 10_000 }
+    Motion::Panels.span(ms)
 }
 
 /// `taskless --osd-preview [seconds]`: the indicator at 68 %, under a

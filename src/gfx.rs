@@ -302,7 +302,8 @@ impl Gfx {
     /// over `ms` instead of jumping.
     /// Sets how fast every animation plays (2 = twice as fast, 0 = at
     /// once), for the whole compositor.
-    pub fn set_animation_speed(&self, speed: f32) -> Result<()> {
+    /// Returns the rate in effect.
+    pub fn set_animation_speed(&self, speed: f32) -> Result<f32> {
         let (min, max) = (
             Compositor::MinGlobalPlaybackRate()?,
             Compositor::MaxGlobalPlaybackRate()?,
@@ -311,7 +312,7 @@ impl Gfx {
         self.compositor.SetGlobalPlaybackRate(rate)?;
         TIME_FACTOR.store((1.0 / rate).to_bits(), std::sync::atomic::Ordering::Relaxed);
         crate::log!("animations: speed {speed}, compositor playback rate {rate}");
-        Ok(())
+        Ok(rate)
     }
 
     pub fn implicit(&self, visual: &Visual, properties: &[&str], ms: i64) -> Result<()> {

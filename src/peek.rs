@@ -9,6 +9,7 @@
 //! opened.
 
 use crate::config::{Color, Config};
+use crate::motion::Motion;
 use crate::gfx::{self, Edge, Gfx, Glass, TextBlock, v2, v3};
 use crate::icon::IconImage;
 use crate::snapshot::Snapshot;
@@ -423,7 +424,7 @@ impl Peek {
             let (bx, by, bw, bh) = place.close;
             let badge = c.CreateContainerVisual()?;
             badge.SetOpacity(0.0)?;
-            gfx.implicit(&badge.cast()?, &["Opacity"], crate::topbar::HOVER_MS)?;
+            gfx.implicit(&badge.cast()?, &["Opacity"], Motion::Panels.ms(crate::topbar::HOVER_MS))?;
             body.Children()?.InsertAtTop(&badge)?;
             let pad = (2.0 * s).ceil();
             let disc = gfx.surface(bw + 2.0 * pad, bh + 2.0 * pad)?;
@@ -441,7 +442,7 @@ impl Peek {
             close_shade.SetOffset(v3(bx, by))?;
             close_shade.SetSize(v2(bw, bh))?;
             close_shade.SetOpacity(0.0)?;
-            gfx.implicit(&close_shade.cast()?, &["Opacity"], crate::topbar::HOVER_MS)?;
+            gfx.implicit(&close_shade.cast()?, &["Opacity"], Motion::Panels.ms(crate::topbar::HOVER_MS))?;
             badge.Children()?.InsertAtTop(&close_shade)?;
 
             // Its still, taken now at the size shown.
@@ -834,12 +835,8 @@ fn animate(
             a.cast()?
         }
     };
-    anim.SetDuration(windows::Foundation::TimeSpan {
-        Duration: ms * 10_000,
-    })?;
-    anim.SetDelayTime(windows::Foundation::TimeSpan {
-        Duration: delay * 10_000,
-    })?;
+    anim.SetDuration(Motion::Panels.span(ms))?;
+    anim.SetDelayTime(Motion::Panels.span(delay))?;
     v.StartAnimation(&HSTRING::from(property), &anim)
 }
 

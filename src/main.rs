@@ -19,6 +19,7 @@ mod hdr;
 mod icon;
 mod menu;
 mod menu_preview;
+mod motion;
 mod osd;
 mod peek;
 mod preview;

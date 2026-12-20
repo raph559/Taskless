@@ -10,6 +10,7 @@
 //! it goes.
 
 use crate::config::{Color, Config};
+use crate::motion::Motion;
 use crate::gfx::{self, Edge, Gfx, Glass, TextBlock, v2, v3};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
@@ -352,7 +353,7 @@ impl Menu {
         gfx.implicit(
             &highlight.cast()?,
             &["Offset", "Opacity", "Scale"],
-            crate::topbar::HOVER_MS,
+            Motion::Panels.ms(crate::topbar::HOVER_MS),
         )?;
         root.Children()?.InsertAtTop(&highlight)?;
 
@@ -454,9 +455,7 @@ impl Menu {
         let ease = gfx.ease()?;
         let fade = c.CreateScalarKeyFrameAnimation()?;
         fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
-        fade.SetDuration(windows::Foundation::TimeSpan {
-            Duration: 190 * 10_000,
-        })?;
+        fade.SetDuration(Motion::Panels.span(190))?;
         root.StartAnimation(h!("Opacity"), &fade)?;
         let grow = c.CreateVector3KeyFrameAnimation()?;
         grow.InsertKeyFrameWithEasingFunction(
@@ -468,9 +467,7 @@ impl Menu {
             },
             &ease,
         )?;
-        grow.SetDuration(windows::Foundation::TimeSpan {
-            Duration: 250 * 10_000,
-        })?;
+        grow.SetDuration(Motion::Panels.span(250))?;
         root.StartAnimation(h!("Scale"), &grow)?;
 
         unsafe {
@@ -666,9 +663,7 @@ impl Menu {
         let ease = gfx.ease()?;
         let fade = c.CreateScalarKeyFrameAnimation()?;
         fade.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
-        fade.SetDuration(windows::Foundation::TimeSpan {
-            Duration: CLOSE_MS * 10_000,
-        })?;
+        fade.SetDuration(Motion::Panels.span(CLOSE_MS))?;
         self.root.StartAnimation(h!("Opacity"), &fade)?;
         let shrink = c.CreateVector3KeyFrameAnimation()?;
         shrink.InsertKeyFrameWithEasingFunction(
@@ -680,9 +675,7 @@ impl Menu {
             },
             &ease,
         )?;
-        shrink.SetDuration(windows::Foundation::TimeSpan {
-            Duration: CLOSE_MS * 10_000,
-        })?;
+        shrink.SetDuration(Motion::Panels.span(CLOSE_MS))?;
         self.root.StartAnimation(h!("Scale"), &shrink)
     }
 

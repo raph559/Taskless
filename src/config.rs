@@ -16,6 +16,63 @@ pub struct Config {
     pub topbar: TopBar,
     pub dock: Dock,
     pub alt_tab: AltTab,
+    pub animations: Animations,
+}
+
+/// Speeds of their own for some animations (see motion.rs).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Animations {
+    /// Windows flying into the dock and out of it, or closing.
+    pub windows: Speed,
+    /// The dock coming up and going away.
+    pub dock: Speed,
+    /// The dock's icons: magnification, moves, launches.
+    pub icons: Speed,
+    /// The Start menu and Taskless Search.
+    pub start: Speed,
+    /// The Control Center, menus, window previews, volume indicator.
+    pub panels: Speed,
+    pub alt_tab: Speed,
+}
+
+/// `"auto"`, or a speed as `general.animation_speed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Speed {
+    /// Follows `general.animation_speed`.
+    #[default]
+    General,
+    Times(f32),
+}
+
+impl Speed {
+    pub fn or(self, general: f32) -> f32 {
+        match self {
+            Self::General => general,
+            Self::Times(s) => s,
+        }
+    }
+}
+
+impl Serialize for Speed {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::General => s.serialize_str("auto"),
+            Self::Times(v) => s.serialize_f32(*v),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Speed {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match toml::Value::deserialize(d)? {
+            toml::Value::Float(v) if v.is_finite() => Self::Times(v.clamp(0.0, 10.0) as f32),
+            toml::Value::Integer(v) => Self::Times(v.clamp(0, 10) as f32),
+            // Anything else follows the general speed, without losing
+            // the rest of the file.
+            _ => Self::General,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -707,6 +764,16 @@ pub const DEFAULT_FILE: &str = r##"# Taskless configuration. Saved changes apply
 # (Windows's own).
 # style = "cards"
 
+[animations]
+# A speed of its own for one kind of animation: a number as above, or
+# "auto" to follow animation_speed.
+# windows = "auto"           # windows flying into the dock, closing
+# dock = "auto"              # the dock coming up and going away
+# icons = "auto"             # the dock's icons
+# start = "auto"             # the Start menu and Taskless Search
+# panels = "auto"            # the Control Center, menus, previews, volume
+# alt_tab = "auto"
+
 [theme]
 # font = "Segoe UI Variable Text"
 # icon_font = "Segoe Fluent Icons"
@@ -835,6 +902,24 @@ mod tests {
         let (c, e) = parse("[theme]\naccent = \"blue\"\n");
         assert!(e.unwrap().contains("invalid color"));
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn an_animation_follows_the_general_speed_or_its_own() {
+        let (c, e) = parse("[general]\nanimation_speed = 1.5\n[animations]\nwindows = 2\ndock = 0.5\nstart = \"auto\"\n");
+        assert_eq!(e, None);
+        assert_eq!(c.animations.windows.or(1.5), 2.0);
+        assert_eq!(c.animations.dock.or(1.5), 0.5);
+        assert_eq!(c.animations.start.or(1.5), 1.5);
+        assert_eq!(c.animations.alt_tab, Speed::General);
+        assert_eq!(parse(&toml::to_string(&c).unwrap()), (c, None));
+        // Out of range, or not a speed: the rest of the file still counts.
+        let (c, e) = parse("[animations]\nwindows = -3\ndock = nan\nicons = \"fast\"\npanels = 99\n[dock]\nicon_size = 48\n");
+        assert_eq!(e, None);
+        assert_eq!(c.animations.windows, Speed::Times(0.0));
+        assert_eq!((c.animations.dock, c.animations.icons), (Speed::General, Speed::General));
+        assert_eq!(c.animations.panels, Speed::Times(10.0));
+        assert_eq!(c.dock.icon_size, 48.0);
     }
 
     #[test]

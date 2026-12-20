@@ -138,7 +138,7 @@ impl App {
                 SetTimer(
                     Some(self.host),
                     TIMER_START_GONE,
-                    crate::gfx::anim_ms(crate::start::CLOSE_MS as u64) + 30,
+                    crate::motion::Motion::Start.wait(crate::start::CLOSE_MS as u64) + 30,
                     None,
                 );
             }

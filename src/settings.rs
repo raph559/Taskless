@@ -1,5 +1,6 @@
 //! The settings window: Taskless's dark glass, a sidebar of sections and
-//! cards of settings, each with its control. It edits the config file
+//! cards of settings, each with its control. Typing looks through every
+//! section and shows the settings found. It edits the config file
 //! through the app (`Action::Write`), shows the values the app reloads
 //! (`sync`), and has sliders act while dragged (`Action::Preview`). What
 //! it shows and where comes from `settings_model`.
@@ -12,11 +13,12 @@
 use crate::config::{Color, Config};
 use crate::format::Lang;
 use crate::gfx::{self, Edge, Gfx, Glass, v2, v3};
+use crate::search::field::{Edit, Field};
 use crate::settings_model::{
     self as model, CARD_PAD, CARD_W, CARD_X, CHIP_GAP, CHIP_H, CHIP_W, CHIPS_LABEL_H,
     CLOSE_BUTTON, Control, FILE_BUTTON, HEADER_H, PANE_W, PageLayout, RESET_ALL_BUTTON,
-    RESET_SIZE, SETTINGS, SIDE_ITEM_H, SIDE_ROW, SIDE_TOP, SIDE_X, SIDEBAR_W, Section, WIN_H,
-    WIN_W,
+    RESET_SIZE, SEARCH_BOX, SEARCH_TEXT, SETTINGS, SIDE_ITEM_H, SIDE_ROW, SIDE_TOP, SIDE_X,
+    SIDEBAR_W, Section, TITLE_H, WIN_H, WIN_W,
 };
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
@@ -88,6 +90,11 @@ const VALUE_W: f32 = 54.0;
 const SEGMENT_H: f32 = 26.0;
 /// Scroll step of one mouse wheel notch, in DIPs.
 const WHEEL_STEP: f32 = 56.0;
+/// The search field, and with the keyboard's focus.
+const FIELD: Color = Color::rgba(255, 255, 255, 18);
+const FIELD_ON: Color = Color::rgba(255, 255, 255, 30);
+/// Its cross, at its right end.
+const CLEAR_W: f32 = 28.0;
 const RESET_GLYPH: &str = "\u{E777}";
 
 /// Where a row's control is, in page DIPs.
@@ -155,6 +162,8 @@ enum Part {
     },
     Slider {
         value: f64,
+        /// What its label says.
+        shown: String,
         fill: ShapeVisual,
         thumb: ShapeVisual,
         label: CompositionDrawingSurface,
@@ -201,6 +210,7 @@ struct Formats {
     icon: IDWriteTextFormat,
     close: IDWriteTextFormat,
     reset: IDWriteTextFormat,
+    clear: IDWriteTextFormat,
 }
 
 pub struct Settings {
@@ -213,6 +223,13 @@ pub struct Settings {
     error: Option<String>,
     page: PageLayout,
     screens: screens::Screens,
+    /// The search: while it holds text the page shows what it finds.
+    search: Field,
+    /// The search has the keyboard's focus (its caret shows).
+    searching: bool,
+    search_surface: Option<CompositionDrawingSurface>,
+    /// The settings on the page, in order.
+    listed: Vec<usize>,
     rows: Vec<Row>,
     scroll: f32,
     /// The slider row being dragged.
@@ -256,6 +273,7 @@ fn formats(gfx: &Gfx, config: &Config) -> Result<Formats> {
         icon: gfx.text_format(icons, 15.0, normal)?,
         close: gfx.text_format(icons, 10.0, normal)?,
         reset: gfx.text_format(icons, 12.0, normal)?,
+        clear: gfx.text_format(icons, 8.5, normal)?,
     })
 }
 
@@ -389,8 +407,12 @@ impl Settings {
             section,
             config: config.clone(),
             error,
-            page: model::page(section, 0, &|_| (0.0, 0.0)),
+            page: model::page(&[], 0, &|_| (0.0, 0.0)),
             screens: screens::Screens::default(),
+            search: Field::default(),
+            searching: false,
+            search_surface: None,
+            listed: Vec::new(),
             rows: Vec::new(),
             scroll: 0.0,
             dragging: None,
@@ -424,6 +446,11 @@ impl Settings {
         Ok(me)
     }
 
+    #[cfg(debug_assertions)]
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     pub fn focus(&self) {
         unsafe {
             if IsIconic(self.hwnd).as_bool() {
@@ -443,9 +470,11 @@ impl Settings {
     pub fn sync(&mut self, gfx: &Gfx, config: &Config, lang: Lang, error: Option<String>) {
         let error_changed = error != self.error;
         self.error = error;
-        let fallback_changed = matches!(self.section, Section::Dock | Section::Bar)
-            && self.screens.offline(screens::setting(config, self.section))
-                != self.screens.offline(screens::setting(&self.config, self.section));
+        let fallback_changed = self.screens.len() > 0
+            && [Section::Dock, Section::Bar].iter().any(|&section| {
+                self.screens.offline(screens::setting(config, section))
+                    != self.screens.offline(screens::setting(&self.config, section))
+            });
         let relayout = lang != self.lang
             || config.theme.font != self.config.theme.font
             || config.theme.icon_font != self.config.theme.icon_font;
@@ -456,7 +485,7 @@ impl Settings {
                 self.formats = f;
                 self.build(gfx)
             })
-        } else if fallback_changed {
+        } else if fallback_changed || (self.dragging.is_none() && self.matching() != self.listed) {
             self.build_header(gfx).and_then(|_| self.refresh_page(gfx))
         } else if error_changed {
             self.build_header(gfx).and_then(|_| self.apply_values(gfx, true))
@@ -501,10 +530,20 @@ impl Settings {
         gfx.implicit(&highlight.cast()?, &["Offset"], 200)?;
         self.side_highlight = Some(highlight);
 
+        if !self.search.text().is_empty() {
+            self.show_side_highlight(false)?;
+        }
+
         let sidebar = gfx.surface((SIDEBAR_W * s).round(), (WIN_H * s).round())?;
         self.root.Children()?.InsertAtTop(&gfx.sprite(&sidebar)?)?;
         self.sidebar = Some(sidebar);
         self.draw_sidebar(gfx)?;
+        let field = gfx.surface((SEARCH_BOX.2 * s).round(), (SEARCH_BOX.3 * s).round())?;
+        let sprite = gfx.sprite(&field)?;
+        sprite.SetOffset(v3((SEARCH_BOX.0 * s).round(), (SEARCH_BOX.1 * s).round()))?;
+        self.root.Children()?.InsertAtTop(&sprite)?;
+        self.search_surface = Some(field);
+        self.draw_search(gfx)?;
 
         let pane = c.CreateContainerVisual()?;
         pane.SetOffset(v3((SIDEBAR_W * s).round(), (HEADER_H * s).round()))?;
@@ -526,8 +565,77 @@ impl Settings {
         (SIDE_X, SIDE_TOP + i as f32 * SIDE_ROW, SIDEBAR_W - 2.0 * SIDE_X, SIDE_ITEM_H)
     }
 
-    /// The sidebar's text: its title, the sections, "reset all" and
-    /// "open the file".
+    /// The selection behind the section shown: none over search results.
+    fn show_side_highlight(&self, on: bool) -> Result<()> {
+        match &self.side_highlight {
+            Some(h) => h.SetOpacity(if on { 1.0 } else { 0.0 }),
+            None => Ok(()),
+        }
+    }
+
+    /// The search field: a capsule, a magnifier, what is typed.
+    fn draw_search(&mut self, gfx: &Gfx) -> Result<()> {
+        let Some(surface) = self.search_surface.clone() else {
+            return Ok(());
+        };
+        let (_, _, w, h) = SEARCH_BOX;
+        let text = self.config.theme.text;
+        let soft = self.config.theme.text_secondary;
+        let typed = !self.search.text().is_empty();
+        let room = w - SEARCH_TEXT - if typed { CLEAR_W } else { 10.0 };
+        let field = (SEARCH_TEXT, 0.0, room, h);
+        let line = self.search.line(gfx, &self.formats.label, room, h)?;
+        let glyph = gfx.layout("\u{E721}", &self.formats.reset, h)?;
+        let clear = gfx.layout("\u{E8BB}", &self.formats.clear, h)?;
+        let hint = if self.lang == Lang::Fr { "Rechercher" } else { "Search" };
+        let hint = gfx.layout(hint, &self.formats.label, h)?;
+        let focused = self.searching;
+        gfx.draw(&surface, self.scale, |ctx| {
+            gfx::fill_rounded(ctx, gfx::rect(0.0, 0.0, w, h), 8.0, if focused { FIELD_ON } else { FIELD })?;
+            gfx::draw_text(ctx, &glyph, 12.0, 0.0, soft)?;
+            if typed {
+                gfx::draw_text(ctx, &clear, w - CLEAR_W + (CLEAR_W - clear.width) / 2.0, 0.0, soft)?;
+            } else {
+                gfx::draw_text(ctx, &hint, SEARCH_TEXT + if focused { 4.0 } else { 0.0 }, 0.0, soft)?;
+            }
+            if typed && !focused {
+                line.draw_text(ctx, field, text)
+            } else if focused {
+                line.draw(ctx, field, 18.0, text)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    /// The settings for the page: the section's, or those the search finds.
+    fn matching(&self) -> Vec<usize> {
+        if self.search.text().trim().is_empty() {
+            model::section_settings(self.section, &self.config)
+        } else {
+            model::search(self.search.text())
+        }
+    }
+
+    /// The search changed: show what it finds, from the top.
+    fn searched(&mut self, gfx: &Gfx) -> Result<()> {
+        self.show_side_highlight(self.search.text().is_empty())?;
+        self.draw_search(gfx)?;
+        self.build_header(gfx)?;
+        self.build_page(gfx)?;
+        self.update_hover()
+    }
+
+    /// Gives the search the keyboard's focus, or takes it back.
+    fn focus_search(&mut self, gfx: &Gfx, on: bool) -> Result<()> {
+        if self.searching == on {
+            return Ok(());
+        }
+        self.searching = on;
+        self.draw_search(gfx)
+    }
+
+    /// The sidebar's text: the sections, "reset all" and "open the file".
     fn draw_sidebar(&self, gfx: &Gfx) -> Result<()> {
         let Some(surface) = &self.sidebar else {
             return Ok(());
@@ -537,7 +645,6 @@ impl Settings {
         let text = self.config.theme.text;
         let soft = self.config.theme.text_secondary;
         let fr = self.lang == Lang::Fr;
-        let title = gfx.layout(if fr { "Réglages" } else { "Settings" }, &f.side_title, 20.0)?;
         let entries = Section::ALL
             .iter()
             .map(|sec| {
@@ -559,7 +666,6 @@ impl Settings {
         };
         let reset = gfx.layout(reset_text, &f.small, h)?;
         gfx.draw(surface, s, |ctx| {
-            gfx::draw_text(ctx, &title, SIDE_X + 10.0, 18.0, soft)?;
             for (i, (icon, label)) in entries.iter().enumerate() {
                 let y = SIDE_TOP + i as f32 * SIDE_ROW;
                 gfx::draw_text(ctx, icon, SIDE_X + 12.0, y, text)?;
@@ -581,7 +687,12 @@ impl Settings {
         let s = self.scale;
         let f = &self.formats;
         let fr = self.lang == Lang::Fr;
-        let title = gfx.layout(self.section.name(self.lang), &f.title, 28.0)?;
+        let title = match (self.search.text().trim().is_empty(), fr) {
+            (true, _) => self.section.name(self.lang),
+            (false, true) => "Résultats",
+            (false, false) => "Results",
+        };
+        let title = gfx.layout(title, &f.title, 28.0)?;
         let close = gfx.layout("\u{E8BB}", &f.close, CLOSE_BUTTON.3)?;
         let error = match &self.error {
             Some(_) => Some(gfx.layout(
@@ -620,7 +731,7 @@ impl Settings {
 
     /// Called by the host after Windows has settled a display change.
     pub fn refresh_displays(&mut self, gfx: &Gfx) {
-        let screens = screens::Screens::read(self.section, self.lang);
+        let screens = screens::Screens::read(self.has_screens(), self.lang);
         if screens != self.screens {
             self.screens = screens;
             if let Err(e) = self.refresh_page(gfx) {
@@ -630,9 +741,14 @@ impl Settings {
     }
 
     fn build_page(&mut self, gfx: &Gfx) -> Result<()> {
-        self.screens = screens::Screens::read(self.section, self.lang);
+        self.listed = self.matching();
+        self.screens = screens::Screens::read(self.has_screens(), self.lang);
         self.scroll = 0.0;
         self.refresh_page(gfx)
+    }
+
+    fn has_screens(&self) -> bool {
+        self.listed.iter().any(|&i| matches!(SETTINGS[i].control, Control::Screens))
     }
 
     /// Rebuild the current section's cards and controls without losing
@@ -657,7 +773,8 @@ impl Settings {
             sub: Option<gfx::TextBlock>,
             options: Vec<gfx::TextBlock>,
         }
-        let indices = model::section_settings(self.section);
+        self.listed = self.matching();
+        let indices = self.listed.clone();
         let mut texts = Vec::new();
         for &i in &indices {
             let st = &SETTINGS[i];
@@ -675,7 +792,7 @@ impl Settings {
                 _ => Vec::new(),
             };
             let label = if matches!(st.control, Control::Screens)
-                && self.screens.offline(screens::setting(&self.config, self.section))
+                && self.screens.offline(screens::setting(&self.config, st.section))
             {
                 if self.lang == Lang::Fr { "Écrans · Principal temporaire" } else { "Screens · Using main for now" }
             } else {
@@ -700,13 +817,29 @@ impl Settings {
             let text_w = t.label.width.max(t.sub.as_ref().map_or(0.0, |b| b.width));
             let control_w = match &SETTINGS[i].control {
                 Control::Toggle => TOGGLE.0,
-                Control::Slider { .. } => SLIDER_W + 12.0 + VALUE_W,
+                Control::Slider { .. } | Control::Speed => SLIDER_W + 12.0 + VALUE_W,
                 Control::Choice(_) => segment_widths(&t.options).iter().sum::<f32>() + 4.0,
                 Control::Chips(_) | Control::Screens => 0.0,
             };
             (text_w, control_w + RESET_SIZE + 8.0)
         };
-        self.page = model::page(self.section, self.screens.len(), &widths);
+        self.page = model::page(&indices, self.screens.len(), &widths);
+
+        // The cards' titles: among results, with their section's name.
+        let results = !self.search.text().trim().is_empty();
+        let mut titles = Vec::new();
+        for &(y, i) in &self.page.titles {
+            let title = SETTINGS[i].title.map_or("", |t| t[(self.lang != Lang::Fr) as usize]);
+            let section = SETTINGS[i].section.name(self.lang);
+            let title = if results && section != title { format!("{section}  ›  {title}") } else { title.to_string() };
+            titles.push((y, gfx.layout(&title, &f.side_title, TITLE_H)?));
+        }
+        let none = if indices.is_empty() {
+            let text = if self.lang == Lang::Fr { "Aucun réglage trouvé" } else { "No setting found" };
+            Some(gfx.layout(text, &f.label, 60.0)?)
+        } else {
+            None
+        };
 
         // The reset glyph, drawn once for every row.
         let glyph = gfx.layout(RESET_GLYPH, &f.reset, RESET_SIZE)?;
@@ -770,7 +903,7 @@ impl Settings {
                     selections.push(pill.clone());
                     (Geom::Choice(segments), Part::Choice { selected: None, pill }, start)
                 }
-                Control::Slider { .. } => {
+                Control::Slider { .. } | Control::Speed => {
                     let track = (right - VALUE_W - 12.0 - SLIDER_W, cy - 2.0, SLIDER_W, 4.0);
                     let px = snap(track, s);
                     tracks.push(shape(gfx, SLIDER_TRACK, px, px.3 / 2.0, None)?.0);
@@ -799,6 +932,7 @@ impl Settings {
                     tops.push(sprite.cast()?);
                     let part = Part::Slider {
                         value: f64::NAN,
+                        shown: String::new(),
                         fill,
                         thumb,
                         label,
@@ -868,7 +1002,8 @@ impl Settings {
         }
 
         // Below the controls: cards and separators.
-        let height = self.page.height;
+        // Room for the note when there is nothing on it.
+        let height = if none.is_some() { 120.0 } else { self.page.height };
         let under = gfx.surface((PANE_W * s).round(), (height * s).round())?;
         let cards = self.page.cards.clone();
         gfx.draw(&under, s, |ctx| {
@@ -908,6 +1043,12 @@ impl Settings {
         // Labels.
         let over = gfx.surface((PANE_W * s).round(), (height * s).round())?;
         gfx.draw(&over, s, |ctx| {
+            for (y, title) in &titles {
+                gfx::draw_text(ctx, title, CARD_X + 4.0, *y - 1.0, soft)?;
+            }
+            if let Some(none) = &none {
+                gfx::draw_text(ctx, none, CARD_X + (CARD_W - none.width) / 2.0, 60.0, soft)?;
+            }
             for (row, t) in rows.iter().zip(&texts) {
                 let body = row.h - SETTINGS[row.setting].preview_h();
                 let stacked = body > model::text_height(&SETTINGS[row.setting]) + 0.5;
@@ -1001,15 +1142,16 @@ impl Settings {
                 }
                 Control::Choice(opts) => self.set_choice(i, model::choice_index(opts, &value))?,
                 Control::Screens => {
-                    let active = self.screens.active(screens::setting(&self.config, self.section));
+                    let active = self.screens.active(screens::setting(&self.config, st.section));
                     self.set_chips(i, &active)?;
                 }
-                Control::Slider { .. } => {
+                Control::Slider { .. } | Control::Speed => {
                     // Not while it is dragged: the pointer has it.
-                    if self.dragging != Some(i)
-                        && let Some(v) = model::number(&value)
-                    {
-                        self.set_slider(gfx, i, v)?;
+                    if self.dragging != Some(i) {
+                        // A speed that follows the general one stands there.
+                        let own = model::number(&value);
+                        let v = own.unwrap_or(self.config.general.animation_speed as f64);
+                        self.set_slider(gfx, i, v, own.is_none())?;
                     }
                 }
                 Control::Chips(opts) => {
@@ -1110,8 +1252,9 @@ impl Settings {
         Ok(())
     }
 
-    /// Shows `v` on a slider. True if it changed.
-    fn set_slider(&mut self, gfx: &Gfx, row: usize, v: f64) -> Result<bool> {
+    /// Shows `v` on a slider, named "Auto" if it only `follows` another
+    /// setting. True if it changed.
+    fn set_slider(&mut self, gfx: &Gfx, row: usize, v: f64, follows: bool) -> Result<bool> {
         let s = self.scale;
         let lang = self.lang;
         let text = self.config.theme.text;
@@ -1119,24 +1262,26 @@ impl Settings {
         let Some(r) = self.rows.get_mut(row) else {
             return Ok(false);
         };
-        let Control::Slider {
-            min,
-            max,
-            step,
-            unit,
-            ..
-        } = SETTINGS[r.setting].control
+        let st = &SETTINGS[r.setting];
+        let Some(model::Range { min, max, step, unit, .. }) = st.range() else {
+            return Ok(false);
+        };
+        let (Geom::Slider(track), Part::Slider { value, shown, fill, thumb, label }) = (&r.geom, &mut r.part)
         else {
             return Ok(false);
         };
-        let (Geom::Slider(track), Part::Slider { value, fill, thumb, label }) = (&r.geom, &mut r.part)
-        else {
-            return Ok(false);
+        let name = if follows {
+            "Auto".to_string()
+        } else if matches!(st.control, Control::Speed) {
+            model::speed_name(v, lang)
+        } else {
+            model::format_number(v, step, unit, lang)
         };
-        if *value == v {
+        if *value == v && *shown == name {
             return Ok(false);
         }
         *value = v;
+        *shown = name;
         let px = snap(*track, s);
         let fraction = model::slider_fraction(min, max, v) as f32;
         let cx = (px.0 + fraction * px.2).round();
@@ -1144,18 +1289,23 @@ impl Settings {
         let cy = px.1 + px.3 / 2.0;
         thumb.SetOffset(v3(cx - (d / 2.0).round(), (cy - d / 2.0).round()))?;
         fill.SetSize(v2((cx - px.0).max(0.0), px.3))?;
-        let block = gfx.layout(&model::format_number(v, step, unit, lang), &format, 20.0)?;
-        gfx.draw(label, s, |ctx| {
-            gfx::draw_text(ctx, &block, VALUE_W - block.width, 0.0, text.with_alpha(0.85))
-        })?;
+        let color = if follows { self.config.theme.text_secondary } else { text.with_alpha(0.85) };
+        let block = gfx.layout(shown, &format, 20.0)?;
+        gfx.draw(label, s, |ctx| gfx::draw_text(ctx, &block, VALUE_W - block.width, 0.0, color))?;
         Ok(true)
     }
 
     fn show_section(&mut self, gfx: &Gfx, section: Section) -> Result<()> {
-        if section == self.section {
+        let results = !self.search.text().is_empty();
+        if section == self.section && !results {
             return Ok(());
         }
         self.section = section;
+        if results {
+            self.search.clear();
+            self.draw_search(gfx)?;
+            self.show_side_highlight(true)?;
+        }
         if let Some(h) = &self.side_highlight {
             let r = snap(self.side_rect(section), self.scale);
             h.SetOffset(v3(r.0, r.1))?;
@@ -1176,6 +1326,13 @@ impl Settings {
             sc.SetOffset(v3(0.0, -(to * self.scale).round()))?;
         }
         self.update_hover()
+    }
+
+    /// The caret goes under the pointer, at `x` in the window.
+    fn place_in_search(&mut self, gfx: &Gfx, x: f32, extend: bool) -> Result<()> {
+        let x = x - SEARCH_BOX.0 - SEARCH_TEXT;
+        self.search.place(gfx, &self.formats.label, SEARCH_BOX.3, x, extend)?;
+        self.draw_search(gfx)
     }
 
     /// A point in window pixels, in DIPs.
@@ -1218,7 +1375,8 @@ impl Settings {
             return Some(Hover::Button(b));
         }
         if let Some(sec) = model::sidebar_at(x, y) {
-            return (sec != self.section).then_some(Hover::Side(sec));
+            let shown = sec == self.section && self.search.text().is_empty();
+            return (!shown).then_some(Hover::Side(sec));
         }
         let (px, py) = self.page_point(x, y)?;
         let (row, target) = self.page_target(px, py)?;
@@ -1350,13 +1508,13 @@ impl Settings {
                     _ => Ok(None),
                 }
             }
-            (Target::Slider, Control::Slider { .. }) => {
+            (Target::Slider, Control::Slider { .. } | Control::Speed) => {
                 self.dragging = Some(i);
                 self.set_hover(None)?;
                 Ok(self.drag_to(gfx, px)?)
             }
             (Target::Chip(j), Control::Screens) => {
-                let current = screens::setting(&self.config, self.section);
+                let current = screens::setting(&self.config, st.section);
                 Ok(self.screens.press(current, j).and_then(write))
             }
             (Target::Chip(j), Control::Chips(opts)) => {
@@ -1392,13 +1550,13 @@ impl Settings {
             return Ok(None);
         };
         let st: &'static model::Setting = &SETTINGS[r.setting];
-        let (Control::Slider { min, max, step, integer, .. }, Geom::Slider(track)) = (&st.control, &r.geom) else {
+        let (Some(range), Geom::Slider(track)) = (st.range(), &r.geom) else {
             return Ok(None);
         };
         let fraction = ((px - track.0) / track.2) as f64;
-        let v = model::slider_value(*min, *max, *step, fraction);
-        let integer = *integer;
-        if self.set_slider(gfx, i, v)? && st.previews() && self.error.is_none() {
+        let v = model::slider_value(range.min, range.max, range.step, fraction);
+        let integer = range.integer;
+        if self.set_slider(gfx, i, v, false)? && st.previews() && self.error.is_none() {
             return Ok(Some(Action::Preview {
                 table: st.table,
                 key: st.key,
@@ -1413,9 +1571,7 @@ impl Settings {
         let i = self.dragging.take()?;
         let r = self.rows.get(i)?;
         let st = &SETTINGS[r.setting];
-        let Control::Slider { integer, .. } = st.control else {
-            return None;
-        };
+        let integer = st.range()?.integer;
         let Part::Slider { value, .. } = &r.part else {
             return None;
         };
@@ -1458,6 +1614,10 @@ impl Settings {
                     }
                     let (x, y) = self.dips(lp);
                     self.pointer = Some((x, y));
+                    if self.search.dragging {
+                        self.place_in_search(gfx, x, true)?;
+                        return Ok((done, None));
+                    }
                     if self.dragging.is_some() {
                         let action = self.drag_to(gfx, x - SIDEBAR_W)?;
                         return Ok((done, action));
@@ -1478,6 +1638,20 @@ impl Settings {
                     unsafe {
                         SetCapture(self.hwnd);
                     }
+                    if model::inside(SEARCH_BOX, x, y) {
+                        let right = SEARCH_BOX.0 + SEARCH_BOX.2;
+                        self.searching = true;
+                        if x >= right - CLEAR_W && !self.search.text().is_empty() {
+                            self.search.clear();
+                            self.searched(gfx)?;
+                        } else {
+                            self.search.dragging = true;
+                            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                            self.place_in_search(gfx, x, shift)?;
+                        }
+                        return Ok((done, None));
+                    }
+                    self.focus_search(gfx, false)?;
                     if let Some(b) = Self::button_at(x, y) {
                         self.pressed = Some(b);
                         return Ok((done, None));
@@ -1497,6 +1671,9 @@ impl Settings {
                         let _ = ReleaseCapture();
                     }
                     let (x, y) = self.dips(lp);
+                    if std::mem::take(&mut self.search.dragging) {
+                        return Ok((done, None));
+                    }
                     if let Some(action) = self.release_slider() {
                         self.update_hover()?;
                         return Ok((done, Some(action)));
@@ -1535,6 +1712,7 @@ impl Settings {
                     (done, None)
                 }
                 WM_CAPTURECHANGED => {
+                    self.search.dragging = false;
                     let action = self.release_slider();
                     (done, action)
                 }
@@ -1545,8 +1723,34 @@ impl Settings {
                 }
                 WM_KEYDOWN => {
                     let vk = VIRTUAL_KEY(wp.0 as u16);
-                    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+                    // AltGr is Ctrl and Alt: it types characters.
+                    let ctrl = down(VK_CONTROL) && !down(VK_MENU);
+                    if self.searching && !matches!(vk, VK_UP | VK_DOWN) {
+                        match self.search.key(self.hwnd, vk.0, ctrl, down(VK_SHIFT)) {
+                            Edit::Ignored => {}
+                            Edit::Moved => {
+                                self.draw_search(gfx)?;
+                                return Ok((done, None));
+                            }
+                            Edit::Text => {
+                                self.searched(gfx)?;
+                                return Ok((done, None));
+                            }
+                        }
+                    }
                     match vk {
+                        VK_ESCAPE if !self.search.text().is_empty() => {
+                            self.search.clear();
+                            self.searched(gfx)?;
+                            (done, None)
+                        }
+                        _ if ctrl && vk.0 == b'F' as u16 => {
+                            self.searching = true;
+                            self.search.key(self.hwnd, VK_A.0, true, false);
+                            self.draw_search(gfx)?;
+                            (done, None)
+                        }
                         VK_ESCAPE => (done, Some(Action::Close)),
                         _ if ctrl && vk.0 == b'W' as u16 => (done, Some(Action::Close)),
                         VK_UP | VK_DOWN => {
@@ -1566,6 +1770,14 @@ impl Settings {
                         }
                         _ => (None, None),
                     }
+                }
+                // Typing goes to the search, wherever the focus was.
+                WM_CHAR => {
+                    if self.search.character(wp.0 as u16) {
+                        self.searching = true;
+                        self.searched(gfx)?;
+                    }
+                    (done, None)
                 }
                 WM_CLOSE => (done, Some(Action::Close)),
                 WM_DPICHANGED => {
@@ -1614,7 +1826,7 @@ pub fn hit_test(hwnd: HWND, lp: LPARAM) -> u32 {
 
 /// Whether a window point (DIPs) drags the window.
 pub fn is_caption(x: f32, y: f32) -> bool {
-    if model::inside(CLOSE_BUTTON, x, y) {
+    if model::inside(CLOSE_BUTTON, x, y) || model::inside(SEARCH_BOX, x, y) {
         return false;
     }
     if x < SIDEBAR_W {
@@ -1631,7 +1843,9 @@ mod tests {
     #[test]
     fn the_header_and_sidebar_top_drag_the_window() {
         assert!(is_caption(400.0, 20.0));
-        assert!(is_caption(60.0, 20.0));
+        // Around the search field, not on it.
+        assert!(is_caption(60.0, 5.0));
+        assert!(!is_caption(60.0, 20.0));
         assert!(!is_caption(60.0, SIDE_TOP + 5.0));
         assert!(!is_caption(400.0, HEADER_H + 10.0));
         let (x, y, w, h) = CLOSE_BUTTON;

@@ -29,6 +29,7 @@
 //! every minimize happens), and back on when another comes forward.
 
 use crate::gfx::{Gfx, v2};
+use crate::motion::Motion;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -254,9 +255,7 @@ unsafe extern "system" fn plain_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 }
 
 fn timespan(d: Duration) -> TimeSpan {
-    TimeSpan {
-        Duration: (d.as_micros() * 10) as i64,
-    }
+    Motion::Windows.length(d)
 }
 
 impl Flights {
@@ -674,7 +673,7 @@ impl Flights {
                         SetTimer(
                             Some(notify),
                             TIMER_HANDOVER,
-                            crate::gfx::anim_ms(HANDOVER.as_millis() as u64) + 8,
+                            Motion::Windows.wait(HANDOVER.as_millis() as u64) + 8,
                             None,
                         );
                     }
@@ -849,11 +848,11 @@ impl Flights {
             }
             TIMER_LANDED => {
                 let swelled = Duration::from_millis(
-                    crate::gfx::anim_ms(LANDING_SWELL.as_millis() as u64) as u64,
+                    Motion::Windows.wait(LANDING_SWELL.as_millis() as u64) as u64,
                 );
                 let settled = SETTLE_WAIT.max(swelled)
                     + Duration::from_millis(
-                        crate::gfx::anim_ms(SETTLE_FADE.as_millis() as u64 + 20) as u64,
+                        Motion::Windows.wait(SETTLE_FADE.as_millis() as u64 + 20) as u64,
                     );
                 for f in self.list.iter().filter(|f| f.on_top) {
                     // In case the window rose again without an event.
@@ -1567,7 +1566,7 @@ fn settle(compositor: Result<Compositor>, root: &ContainerVisual) -> Result<()> 
     let fade = c.CreateScalarKeyFrameAnimation()?;
     fade.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
     // Not before the landing swell is over.
-    fade.SetDelayTime(timespan(crate::gfx::unscaled(SETTLE_WAIT).max(LANDING_SWELL)))?;
+    fade.SetDelayTime(timespan(Motion::Windows.unscaled(SETTLE_WAIT).max(LANDING_SWELL)))?;
     fade.SetDuration(timespan(SETTLE_FADE))?;
     root.StartAnimation(h!("Opacity"), &fade)
 }
@@ -1736,7 +1735,7 @@ fn slide(gfx: &Gfx, flight: &mut Flight) -> Result<()> {
     let total = flight.delay + flight.duration;
     let left = flight
         .flying_since
-        .map(|t| total.saturating_sub(t.elapsed()))
+        .map(|t| total.saturating_sub(Motion::Windows.unscaled(t.elapsed())))
         .unwrap_or(total)
         .max(Duration::from_millis(60));
     let anim = c.CreateVector3KeyFrameAnimation()?;

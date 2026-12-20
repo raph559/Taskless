@@ -12,6 +12,7 @@ use crate::config::{Color, Config};
 use crate::format::Lang;
 use crate::gfx::{self, Gfx, Glass, TextBlock, v2, v3};
 use crate::icon::IconImage;
+use crate::motion::Motion;
 use crate::search::field::{Edit, Field};
 use crate::shell::apps::StartApp;
 use crate::shell::files::FoundFile;
@@ -404,7 +405,7 @@ impl StartPanel {
         gfx.implicit(
             &highlight.cast()?,
             &["Offset", "Size", "Opacity"],
-            crate::topbar::HOVER_MS,
+            Motion::Start.ms(crate::topbar::HOVER_MS),
         )?;
         root.Children()?.InsertAtTop(&highlight)?;
 
@@ -458,7 +459,7 @@ impl StartPanel {
         list_clip.StartAnimation(h!("Opacity"), &show)?;
         root.Children()?.InsertAtTop(&list_clip)?;
         let list = c.CreateSpriteVisual()?;
-        gfx.implicit(&list.cast()?, &["Offset"], SCROLL_MS)?;
+        gfx.implicit(&list.cast()?, &["Offset"], Motion::Start.ms(SCROLL_MS))?;
         list_clip.Children()?.InsertAtTop(&list)?;
         let cell_highlight = c.CreateSpriteVisual()?;
         cell_highlight.SetBrush(
@@ -472,7 +473,7 @@ impl StartPanel {
         gfx.implicit(
             &cell_highlight.cast()?,
             &["Offset", "Size", "Opacity"],
-            crate::topbar::HOVER_MS,
+            Motion::Start.ms(crate::topbar::HOVER_MS),
         )?;
         list.Children()?.InsertAtTop(&cell_highlight)?;
         let thumb = c.CreateSpriteVisual()?;
@@ -484,7 +485,7 @@ impl StartPanel {
         gfx.bind(&round.cast()?, "Size", "frame.Size", &tv)?;
         gfx.bind(&round.cast()?, "CornerRadius", "Vector2(frame.Size.X / 2, frame.Size.X / 2)", &tv)?;
         thumb.SetClip(&c.CreateGeometricClipWithGeometry(&round)?)?;
-        gfx.implicit(&thumb.cast()?, &["Offset", "Size"], SCROLL_MS)?;
+        gfx.implicit(&thumb.cast()?, &["Offset", "Size"], Motion::Start.ms(SCROLL_MS))?;
         root.Children()?.InsertAtTop(&thumb)?;
 
         let search_format = gfx.text_format(&config.theme.font, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?;
@@ -719,8 +720,8 @@ impl StartPanel {
         if self.drag.take().is_none() {
             return Ok(());
         }
-        gfx.implicit(&self.list.cast()?, &["Offset"], SCROLL_MS)?;
-        gfx.implicit(&self.thumb.cast()?, &["Offset", "Size"], SCROLL_MS)?;
+        gfx.implicit(&self.list.cast()?, &["Offset"], Motion::Start.ms(SCROLL_MS))?;
+        gfx.implicit(&self.thumb.cast()?, &["Offset", "Size"], Motion::Start.ms(SCROLL_MS))?;
         Ok(())
     }
 
@@ -1361,9 +1362,7 @@ fn strips() -> Vec<(f32, f32)> {
 }
 
 fn span(ms: i64) -> windows::Foundation::TimeSpan {
-    windows::Foundation::TimeSpan {
-        Duration: ms * 10_000,
-    }
+    Motion::Start.span(ms)
 }
 
 /// One line of `text` centred in `w`, cut with an ellipsis.

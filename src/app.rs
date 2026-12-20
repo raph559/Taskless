@@ -3,6 +3,7 @@
 //! thread except hardware sampling and config watching, which post messages.
 
 use crate::config::{self, Config};
+use crate::motion::Motion;
 use crate::dock::{self, Dock, IconCache};
 use crate::dock_model::{self, Kind};
 use crate::format::{self, Lang};
@@ -2230,7 +2231,7 @@ impl App {
                     self.fading_ghosts.push(g);
                     // Dropped once the compositor says its fade is over;
                     // this timer only if it never does.
-                    let wait = crate::gfx::anim_ms(crate::ghost::FADE.as_millis() as u64)
+                    let wait = Motion::Windows.wait(crate::ghost::FADE.as_millis() as u64)
                         + crate::ghost::FADE_SAFETY.as_millis() as u32
                         + 30;
                     unsafe { SetTimer(Some(self.host), TIMER_GHOST_DONE, wait, None) };
@@ -2460,7 +2461,7 @@ impl App {
             unsafe { SetTimer(Some(self.host), TIMER_FULLSCREEN_RETRY, 150, None) };
         }
         // The docks that came up may go again, a moment after the landing.
-        unsafe { SetTimer(Some(self.host), TIMER_RECEIVED, crate::gfx::anim_ms(600), None) };
+        unsafe { SetTimer(Some(self.host), TIMER_RECEIVED, Motion::Windows.wait(600), None) };
     }
 
     /// A dock click on a minimized window: it comes out of its icon, and
@@ -3011,13 +3012,15 @@ impl App {
     /// Windows fly into the dock and out of it: on, and animations not
     /// turned off.
     fn flights_on(&self) -> bool {
-        self.config.dock.minimize_into_dock && self.config.general.animation_speed > 0.0
+        let own = self.config.animations.windows;
+        self.config.dock.minimize_into_dock && own.or(self.config.general.animation_speed) > 0.0
     }
 
     /// Puts the animation settings into effect.
     fn apply_animation_settings(&self) {
-        if let Err(e) = self.gfx.set_animation_speed(self.config.general.animation_speed) {
-            crate::log!("animation speed: {e}");
+        match self.gfx.set_animation_speed(self.config.general.animation_speed) {
+            Ok(rate) => crate::motion::apply(&self.config, rate),
+            Err(e) => crate::log!("animation speed: {e}"),
         }
         crate::fly::set_straight(self.config.dock.minimize_effect == "scale");
     }
@@ -3168,7 +3171,8 @@ impl App {
         let pins_changed = old.dock.pinned != new.dock.pinned;
         let tray_changed = old.topbar.tray != new.topbar.tray;
         let flights_changed = old.dock.minimize_into_dock != new.dock.minimize_into_dock
-            || old.general.animation_speed != new.general.animation_speed;
+            || old.general.animation_speed != new.general.animation_speed
+            || old.animations.windows != new.animations.windows;
         let login_changed = old.general.start_at_login != new.general.start_at_login;
         let admin_changed =
             old.general.manage_admin_windows != new.general.manage_admin_windows;
@@ -3970,7 +3974,7 @@ impl App {
                 WM_APP_GHOST if lp.0 == 1 => {
                     // A fade is over. Logged when it ended late: this
                     // thread was busy as it should have started.
-                    let expected = crate::gfx::anim_ms(crate::ghost::FADE.as_millis() as u64) as u128;
+                    let expected = Motion::Windows.wait(crate::ghost::FADE.as_millis() as u64) as u128;
                     for g in self.fading_ghosts.iter().filter(|g| g.done()) {
                         let took = g.played.map_or(0, |t| t.elapsed().as_millis());
                         if took > expected + 80 || cfg!(debug_assertions) {
@@ -4307,7 +4311,7 @@ impl App {
                         TIMER_OSD_HIDE => {
                             unsafe {
                                 let _ = KillTimer(Some(self.host), TIMER_OSD_HIDE);
-                                SetTimer(Some(self.host), TIMER_OSD_GONE, crate::gfx::anim_ms(crate::osd::HIDE_MS as u64) + 30, None);
+                                SetTimer(Some(self.host), TIMER_OSD_GONE, Motion::Panels.wait(crate::osd::HIDE_MS as u64) + 30, None);
                             }
                             if let Some(o) = self.osd.as_mut() {
                                 let _ = o.hide(&self.gfx);
@@ -6979,7 +6983,7 @@ impl App {
             SetTimer(
                 Some(self.host),
                 TIMER_SWITCH_GONE,
-                crate::gfx::anim_ms(crate::switcher::CLOSE_MS as u64 * 3 / 2),
+                Motion::AltTab.wait(crate::switcher::CLOSE_MS as u64 * 3 / 2),
                 None,
             );
         }
@@ -7031,8 +7035,8 @@ impl App {
                     let land = crate::switcher::LAND_MS as u64;
                     let gone = land + crate::switcher::REVEAL_MS as u64 + 80;
                     unsafe {
-                        SetTimer(Some(self.host), TIMER_SWITCH_LAND, crate::gfx::anim_ms(land), None);
-                        SetTimer(Some(self.host), TIMER_SWITCH_GONE, crate::gfx::anim_ms(gone), None);
+                        SetTimer(Some(self.host), TIMER_SWITCH_LAND, Motion::AltTab.wait(land), None);
+                        SetTimer(Some(self.host), TIMER_SWITCH_GONE, Motion::AltTab.wait(gone), None);
                     }
                     return;
                 }
@@ -7095,8 +7099,8 @@ impl App {
                 let open = crate::switcher::COPY_MS as u64;
                 let gone = open + crate::switcher::COPY_FADE_MS as u64 + 80;
                 unsafe {
-                    SetTimer(Some(self.host), TIMER_SWITCH_LAND, crate::gfx::anim_ms(open), None);
-                    SetTimer(Some(self.host), TIMER_SWITCH_GONE, crate::gfx::anim_ms(gone), None);
+                    SetTimer(Some(self.host), TIMER_SWITCH_LAND, Motion::AltTab.wait(open), None);
+                    SetTimer(Some(self.host), TIMER_SWITCH_GONE, Motion::AltTab.wait(gone), None);
                 }
             }
             // Not there yet after all: the next frame.
@@ -7292,7 +7296,7 @@ impl App {
             SetTimer(
                 Some(self.host),
                 TIMER_PEEK_GONE,
-                crate::gfx::anim_ms(crate::peek::FADE_MS as u64) + 40,
+                Motion::Panels.wait(crate::peek::FADE_MS as u64) + 40,
                 None,
             );
         }
@@ -7502,7 +7506,7 @@ impl App {
                     SetTimer(
                         Some(self.host),
                         TIMER_MENU_GONE,
-                        crate::gfx::anim_ms(crate::menu::CLOSE_MS as u64) + 30,
+                        Motion::Panels.wait(crate::menu::CLOSE_MS as u64) + 30,
                         None,
                     );
                 }
@@ -7521,7 +7525,7 @@ impl App {
                     SetTimer(
                         Some(self.host),
                         TIMER_MENU_GONE,
-                        crate::gfx::anim_ms(crate::menu::CLOSE_MS as u64) + 30,
+                        Motion::Panels.wait(crate::menu::CLOSE_MS as u64) + 30,
                         None,
                     );
                 }
@@ -7786,7 +7790,7 @@ impl App {
                     SetTimer(
                         Some(self.host),
                         TIMER_START_GONE,
-                        crate::gfx::anim_ms(crate::start::CLOSE_MS as u64) + 30,
+                        Motion::Start.wait(crate::start::CLOSE_MS as u64) + 30,
                         None,
                     );
                 }
@@ -8413,7 +8417,7 @@ impl App {
                     SetTimer(
                         Some(self.host),
                         TIMER_CONTROL_GONE,
-                        crate::gfx::anim_ms(crate::control::CLOSE_MS as u64) + 30,
+                        Motion::Panels.wait(crate::control::CLOSE_MS as u64) + 30,
                         None,
                     );
                 }

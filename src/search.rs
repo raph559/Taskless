@@ -10,6 +10,7 @@ use crate::config::{Color, Config};
 use crate::format::Lang;
 use crate::gfx::{self, Gfx, Glass, GlassStyle, v3};
 use crate::icon::IconImage;
+use crate::motion::Motion;
 use crate::refraction::{Device, Lens, Refraction};
 use crate::shell::{apps::StartApp, files::FoundFile};
 use crate::win::{self, Monitor};
@@ -247,15 +248,15 @@ impl Panel {
     }
 
     pub fn show(&mut self, gfx: &Gfx, focus: bool) -> Result<()> {
-        gfx.implicit(&self.glass.frame.cast()?, &["Offset", "Size"], RESIZE_MS)?;
-        gfx.implicit(&self.highlight.cast()?, &["Offset", "Opacity"], 105)?;
+        gfx.implicit(&self.glass.frame.cast()?, &["Offset", "Size"], Motion::Start.ms(RESIZE_MS))?;
+        gfx.implicit(&self.highlight.cast()?, &["Offset", "Opacity"], Motion::Start.ms(105))?;
         self.root.SetOpacity(0.)?;
         self.root.SetScale(windows_numerics::Vector3 {
             X: 0.965,
             Y: 0.965,
             Z: 1.,
         })?;
-        gfx.implicit(&self.root.cast()?, &["Opacity", "Scale"], 170)?;
+        gfx.implicit(&self.root.cast()?, &["Opacity", "Scale"], Motion::Start.ms(170))?;
         self.root.SetOpacity(1.)?;
         self.root.SetScale(windows_numerics::Vector3 {
             X: 1.,
@@ -312,9 +313,7 @@ impl Panel {
         let fade = gfx.compositor.CreateScalarKeyFrameAnimation()?;
         fade.InsertKeyFrame(0., 0.)?;
         fade.InsertKeyFrame(1., 1.)?;
-        fade.SetDuration(windows::Foundation::TimeSpan {
-            Duration: 120 * 10_000,
-        })?;
+        fade.SetDuration(Motion::Start.span(120))?;
         image.StartAnimation(h!("Opacity"), &fade)
     }
 
@@ -329,7 +328,7 @@ impl Panel {
         gfx.implicit(
             &self.root.cast()?,
             &["Opacity", "Scale"],
-            crate::start::CLOSE_MS,
+            Motion::Start.ms(crate::start::CLOSE_MS),
         )?;
         self.root.SetOpacity(0.)?;
         self.root.SetScale(windows_numerics::Vector3 {
@@ -428,7 +427,7 @@ impl Panel {
                     SetTimer(
                         Some(self.hwnd),
                         TIMER_REGION,
-                        gfx::anim_ms(RESIZE_MS as u64) + 20,
+                        Motion::Start.wait(RESIZE_MS as u64) + 20,
                         None,
                     );
                 }

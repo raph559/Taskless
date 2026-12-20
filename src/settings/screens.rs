@@ -20,8 +20,9 @@ pub(super) fn setting(config: &Config, section: Section) -> &Monitors {
 }
 
 impl Screens {
-    pub fn read(section: Section, lang: Lang) -> Self {
-        if !matches!(section, Section::Dock | Section::Bar) {
+    /// `needed`: the page has a screen selector.
+    pub fn read(needed: bool, lang: Lang) -> Self {
+        if !needed {
             return Self::default();
         }
         let displays = win::monitors()
@@ -185,7 +186,8 @@ mod tests {
     fn screen_buttons_stay_inside_their_row_with_no_overlap() {
         for n in 0..=8 {
             let screens = choices(n);
-            let page = settings_model::page(Section::Dock, n, &|_| (0.0, 0.0));
+            let dock = settings_model::section_settings(Section::Dock, &Config::default());
+            let page = settings_model::page(&dock, n, &|_| (0.0, 0.0));
             let row = page
                 .rows
                 .iter()

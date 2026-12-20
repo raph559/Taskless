@@ -12,6 +12,7 @@
 //! animates the sliders, mixer expansion and hover highlights.
 
 use crate::config::{Color, Config};
+use crate::motion::Motion;
 use crate::format::Lang;
 use crate::gfx::{self, Edge, Gfx, Glass, TextBlock, v2, v3};
 use crate::icon::IconImage;
@@ -433,7 +434,7 @@ impl GlyphButton {
         body.SetOffset(v3((r.0 * s).round(), (r.1 * s).round()))?;
         body.SetSize(v2(w, h))?;
         body.SetCenterPoint(v3(w / 2.0, h / 2.0))?;
-        gfx.implicit(&body.cast()?, &["Opacity"], 160)?;
+        gfx.implicit(&body.cast()?, &["Opacity"], Motion::Panels.ms(160))?;
         let mut faces = Vec::new();
         for (k, (glyph, format)) in glyphs.iter().enumerate() {
             let block = gfx.layout(glyph, format, r.3)?;
@@ -453,7 +454,7 @@ impl GlyphButton {
             face.SetOpacity(if k == 0 { 1.0 } else { 0.0 })?;
             let small = if k == 0 { 1.0 } else { FACE_OUT };
             face.SetScale(windows_numerics::Vector3 { X: small, Y: small, Z: 1.0 })?;
-            gfx.implicit(&face.cast()?, &["Opacity", "Scale"], FACE_MS)?;
+            gfx.implicit(&face.cast()?, &["Opacity", "Scale"], Motion::Panels.ms(FACE_MS))?;
             body.Children()?.InsertAtTop(&face)?;
             faces.push(face);
         }
@@ -466,7 +467,7 @@ impl GlyphButton {
             round.SetCenter(v2(w / 2.0, h / 2.0))?;
             v.SetClip(&c.CreateGeometricClipWithGeometry(&round)?)?;
             v.SetOpacity(0.0)?;
-            gfx.implicit(&v.cast()?, &["Opacity"], HOVER_GROW_MS)?;
+            gfx.implicit(&v.cast()?, &["Opacity"], Motion::Panels.ms(HOVER_GROW_MS))?;
             body.Children()?.InsertAtTop(&v)?;
             Some(v)
         } else {
@@ -687,7 +688,7 @@ impl RoundButton {
                 gfx::draw_text(ctx, &block, (ROUND - w) / 2.0 - left, 0.0, ink)
             })?;
             let v = gfx.sprite(&surface)?;
-            gfx.implicit(&v.cast()?, &["Opacity"], MUTE_FADE_MS)?;
+            gfx.implicit(&v.cast()?, &["Opacity"], Motion::Panels.ms(MUTE_FADE_MS))?;
             body.Children()?.InsertAtTop(&v)?;
             Ok(v)
         };
@@ -913,7 +914,7 @@ impl Holder {
                 let shadow = g.shadow(gfx, r, (16.0 * s).round(), s, true)?;
                 parent.Children()?.InsertAtTop(&shadow)?;
                 parent.Children()?.InsertAtTop(&g.frame)?;
-                gfx.implicit(&g.frame.cast()?, &["Offset", "Size"], EXPAND_MS)?;
+                gfx.implicit(&g.frame.cast()?, &["Offset", "Size"], Motion::Panels.ms(EXPAND_MS))?;
                 Ok(Holder::Tile(g))
             }
             Look::Panel => {
@@ -923,7 +924,7 @@ impl Holder {
                 v.SetSize(v2(px(W), px(h)))?;
                 rounded(gfx, &v, TILE_R * s)?;
                 parent.Children()?.InsertAtTop(&v)?;
-                gfx.implicit(&v.cast()?, &["Offset", "Size"], EXPAND_MS)?;
+                gfx.implicit(&v.cast()?, &["Offset", "Size"], Motion::Panels.ms(EXPAND_MS))?;
                 Ok(Holder::Module(v))
             }
         }
@@ -1101,7 +1102,7 @@ impl ControlCenter {
             let shadow = g.shadow(gfx, r, m, s, true)?;
             root.Children()?.InsertAtTop(&shadow)?;
             root.Children()?.InsertAtTop(&g.frame)?;
-            gfx.implicit(&g.frame.cast()?, &["Size"], EXPAND_MS)?;
+            gfx.implicit(&g.frame.cast()?, &["Size"], Motion::Panels.ms(EXPAND_MS))?;
             Some(g)
         } else {
             None
@@ -1119,7 +1120,7 @@ impl ControlCenter {
         media_layer.SetOffset(v3(origin.0, origin.1 + px(lay.media_y)))?;
         media_layer.SetSize(v2(px(W), px(MEDIA_H)))?;
         media_layer.SetIsVisible(has_media)?;
-        gfx.implicit(&media_layer.cast()?, &["Offset"], EXPAND_MS)?;
+        gfx.implicit(&media_layer.cast()?, &["Offset"], Motion::Panels.ms(EXPAND_MS))?;
         if !only_links {
             Holder::new(gfx, &media_layer, look, highlight, s, (0.0, 0.0), MEDIA_H)?;
             root.Children()?.InsertAtTop(&media_layer)?;
@@ -1130,7 +1131,7 @@ impl ControlCenter {
         sound_box.SetOffset(v3(origin.0, origin.1))?;
         sound_box.SetSize(v2(px(W), px(lay.sound_h)))?;
         sound_box.SetClip(&c.CreateInsetClip()?)?;
-        gfx.implicit(&sound_box.cast()?, &["Offset", "Size"], EXPAND_MS)?;
+        gfx.implicit(&sound_box.cast()?, &["Offset", "Size"], Motion::Panels.ms(EXPAND_MS))?;
         root.Children()?.InsertAtTop(&sound_box)?;
         sound_box.SetIsVisible(!only_links)?;
         let sound_highlight = c.CreateSpriteVisual()?;
@@ -1159,12 +1160,12 @@ impl ControlCenter {
                 links_box.SetOffset(v3(origin.0, origin.1 - px(room)))?;
                 links_box.SetSize(v2(px(W), px(LINKS_H)))?;
                 links_box.SetClip(&c.CreateInsetClip()?)?;
-                gfx.implicit(&links_box.cast()?, &["Size"], EXPAND_MS)?;
+                gfx.implicit(&links_box.cast()?, &["Size"], Motion::Panels.ms(EXPAND_MS))?;
                 root.Children()?.InsertAtTop(&links_box)?;
                 let rows = c.CreateSpriteVisual()?;
                 rows.SetOffset(v3(0.0, px(LINKS_H)))?;
                 rows.SetOpacity(0.0)?;
-                gfx.implicit(&rows.cast()?, &["Opacity"], LIST_IN_MS)?;
+                gfx.implicit(&rows.cast()?, &["Opacity"], Motion::Panels.ms(LIST_IN_MS))?;
                 links_box.Children()?.InsertAtTop(&rows)?;
                 let spinner = {
                     let side = px(SPINNER);
@@ -1211,7 +1212,7 @@ impl ControlCenter {
                 rounded(gfx, &highlight, (TILE_R - 6.0) * s)?;
                 highlight.SetOpacity(0.0)?;
                 links_box.Children()?.InsertAtTop(&highlight)?;
-                gfx.implicit(&highlight.cast()?, &["Offset", "Size", "Opacity"], crate::topbar::HOVER_MS)?;
+                gfx.implicit(&highlight.cast()?, &["Offset", "Size", "Opacity"], Motion::Panels.ms(crate::topbar::HOVER_MS))?;
                 let words = gfx.surface(px(W), px(LINKS_H))?;
                 links_box.Children()?.InsertAtTop(&gfx.sprite(&words)?)?;
                 let round_at = |kind| (half_x(kind) + PX, (LINKS_H - ROUND) / 2.0);
@@ -1231,14 +1232,14 @@ impl ControlCenter {
                     v.SetCenterPoint(v3(side / 2.0, side / 2.0))?;
                     let x = half_x(kind) + W / 2.0 - CHEVRON_IN - CHEVRON / 2.0;
                     v.SetOffset(v3(px(x), px((LINKS_H - CHEVRON) / 2.0)))?;
-                    gfx.implicit(&v.cast()?, &["RotationAngleInDegrees"], CHEVRON_TURN_MS)?;
+                    gfx.implicit(&v.cast()?, &["RotationAngleInDegrees"], Motion::Panels.ms(CHEVRON_TURN_MS))?;
                     links_box.Children()?.InsertAtTop(&v)?;
                     Ok(v)
                 };
                 let chevrons = [chevron(Kind::Wifi)?, chevron(Kind::Bluetooth)?];
                 let tip = c.CreateSpriteVisual()?;
                 tip.SetOpacity(0.0)?;
-                gfx.implicit(&tip.cast()?, &["Opacity"], 140)?;
+                gfx.implicit(&tip.cast()?, &["Opacity"], Motion::Panels.ms(140))?;
                 links_box.Children()?.InsertAtTop(&tip)?;
                 Some(LinksUi {
                     holder,
@@ -1267,7 +1268,7 @@ impl ControlCenter {
         let chip = c.CreateSpriteVisual()?;
         sound_box.Children()?.InsertAtTop(&chip)?;
         let chevron = c.CreateSpriteVisual()?;
-        gfx.implicit(&chevron.cast()?, &["RotationAngleInDegrees"], EXPAND_MS)?;
+        gfx.implicit(&chevron.cast()?, &["RotationAngleInDegrees"], Motion::Panels.ms(EXPAND_MS))?;
         sound_box.Children()?.InsertAtTop(&chevron)?;
 
         // The thick slider.
@@ -1295,7 +1296,7 @@ impl ControlCenter {
         for (v, shown) in [(&speaker_on, !muted), (&speaker_off, muted)] {
             v.SetOffset(v3(px(t.0), px(t.1)))?;
             v.SetOpacity(if shown { 1.0 } else { 0.0 })?;
-            gfx.implicit(&v.cast()?, &["Opacity"], MUTE_FADE_MS)?;
+            gfx.implicit(&v.cast()?, &["Opacity"], Motion::Panels.ms(MUTE_FADE_MS))?;
             sound_box.Children()?.InsertAtTop(v)?;
         }
         let volume_box = c.CreateContainerVisual()?;
@@ -1316,7 +1317,7 @@ impl ControlCenter {
         let volume_meter = c.CreateSpriteVisual()?;
         volume_meter.SetBrush(&c.CreateColorBrushWithColor(gfx::ui_color(METER))?)?;
         volume_meter.SetSize(v2(0.0, px(t.3)))?;
-        gfx.implicit(&volume_meter.cast()?, &["Size"], 70)?;
+        gfx.implicit(&volume_meter.cast()?, &["Size"], Motion::Panels.ms(70))?;
         volume_box.Children()?.InsertAtTop(&volume_meter)?;
         volume_box.Children()?.InsertAtTop(&speaker("\u{E767}", Color::rgba(28, 30, 38, 255))?)?;
         sound_box.Children()?.InsertAtTop(&volume_box)?;
@@ -1349,7 +1350,7 @@ impl ControlCenter {
         progress_box.SetOffset(v3(px(pt.0), px(pt.1)))?;
         progress_box.SetSize(v2(px(pt.2), px(pt.3)))?;
         progress_box.SetCenterPoint(v3(0.0, px(pt.3) / 2.0))?;
-        gfx.implicit(&progress_box.cast()?, &["Scale"], HOVER_GROW_MS)?;
+        gfx.implicit(&progress_box.cast()?, &["Scale"], Motion::Panels.ms(HOVER_GROW_MS))?;
         let track_p = c.CreateSpriteVisual()?;
         track_p.SetBrush(&c.CreateColorBrushWithColor(gfx::ui_color(Color::rgba(255, 255, 255, 56)))?)?;
         track_p.SetSize(v2(px(pt.2), px(pt.3)))?;
@@ -1376,7 +1377,7 @@ impl ControlCenter {
         knob.StartAnimation(h!("Offset"), &follow)?;
         knob.SetOpacity(0.0)?;
         knob.SetScale(windows_numerics::Vector3 { X: 0.4, Y: 0.4, Z: 1.0 })?;
-        gfx.implicit(&knob.cast()?, &["Opacity", "Scale"], HOVER_GROW_MS)?;
+        gfx.implicit(&knob.cast()?, &["Opacity", "Scale"], Motion::Panels.ms(HOVER_GROW_MS))?;
         let times_surface = gfx.surface(px(pt.2), px(16.0))?;
         let times = gfx.sprite(&times_surface)?;
         times.SetOffset(v3(px(pt.0), px(pt.1 + pt.3 + 5.0)))?;
@@ -1487,9 +1488,9 @@ impl ControlCenter {
         this.place_volume()?;
         this.build_lists(gfx)?;
         this.set_playing(gfx, playing)?;
-        gfx.implicit(&this.sound_highlight.cast()?, &["Offset", "Size", "Opacity"], crate::topbar::HOVER_MS)?;
-        gfx.implicit(&this.media_highlight.cast()?, &["Offset", "Size", "Opacity"], crate::topbar::HOVER_MS)?;
-        gfx.implicit(&this.lists.cast()?, &["Opacity"], LIST_IN_MS)?;
+        gfx.implicit(&this.sound_highlight.cast()?, &["Offset", "Size", "Opacity"], Motion::Panels.ms(crate::topbar::HOVER_MS))?;
+        gfx.implicit(&this.media_highlight.cast()?, &["Offset", "Size", "Opacity"], Motion::Panels.ms(crate::topbar::HOVER_MS))?;
+        gfx.implicit(&this.lists.cast()?, &["Opacity"], Motion::Panels.ms(LIST_IN_MS))?;
 
         // Comes out of the bar icon: grows from it as it fades in.
         root.SetCenterPoint(windows_numerics::Vector3 {
@@ -1611,7 +1612,7 @@ impl ControlCenter {
         let container = c.CreateContainerVisual()?;
         container.SetOffset(v3(self.origin.0, self.top + px(self.links_h() + self.gap())))?;
         container.SetSize(v2(px(W), px(h)))?;
-        gfx.implicit(&container.cast()?, &["Offset"], EXPAND_MS)?;
+        gfx.implicit(&container.cast()?, &["Offset"], Motion::Panels.ms(EXPAND_MS))?;
         Holder::new(gfx, &container, self.look, config.theme.glass_highlight, s, (0.0, 0.0), h)?;
         let words = gfx.surface(px(W), px(h))?;
         let title = gfx.layout(self.lang.t("brightness"), label_format, HEADER_H)?;
@@ -1655,7 +1656,7 @@ impl ControlCenter {
             shape.SetCornerRadius(v2(px(t.3) / 2.0, px(t.3) / 2.0))?;
             gfx.bind(&shape.cast()?, "Size", "frame.Size", &fill_box.cast()?)?;
             fill_box.SetClip(&c.CreateGeometricClipWithGeometry(&shape)?)?;
-            gfx.implicit(&fill_box.cast()?, &["Size"], 90)?;
+            gfx.implicit(&fill_box.cast()?, &["Size"], Motion::Panels.ms(90))?;
             let fill = c.CreateSpriteVisual()?;
             fill.SetBrush(&c.CreateColorBrushWithColor(gfx::ui_color(Color::rgba(255, 255, 255, 238)))?)?;
             fill.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
@@ -2149,7 +2150,7 @@ impl ControlCenter {
             self.size_window();
         } else if self.total_h < old {
             unsafe {
-                SetTimer(Some(self.hwnd), TIMER_SHRINK, gfx::anim_ms(EXPAND_MS as u64) + 40, None);
+                SetTimer(Some(self.hwnd), TIMER_SHRINK, Motion::Panels.wait(EXPAND_MS as u64) + 40, None);
             }
         }
         // The sound block's top: under the connections tile, which grows
@@ -2406,7 +2407,7 @@ impl ControlCenter {
             meter.SetOffset(v3(self.px(t.0), self.px(t.1)))?;
             meter.SetSize(v2(0.0, self.px(t.3)))?;
             rounded(gfx, &meter, self.px(t.3) / 2.0)?;
-            gfx.implicit(&meter.cast()?, &["Size"], 70)?;
+            gfx.implicit(&meter.cast()?, &["Size"], Motion::Panels.ms(70))?;
             let knob = gfx.sprite(&knob_surface)?;
             let side = kd + 4.0;
             knob.SetCenterPoint(v3(side / 2.0, side / 2.0))?;
@@ -2435,9 +2436,9 @@ impl ControlCenter {
             // Its state at once, then the fades for what comes.
             row.set_muted(gfx, self.apps[i].muted, false)?;
             for v in [&row.color, &row.grey, &row.name] {
-                gfx.implicit(&v.cast()?, &["Opacity"], MUTE_FADE_MS)?;
+                gfx.implicit(&v.cast()?, &["Opacity"], Motion::Panels.ms(MUTE_FADE_MS))?;
             }
-            gfx.implicit(&row.knob.cast()?, &["Opacity", "Scale"], MUTE_FADE_MS)?;
+            gfx.implicit(&row.knob.cast()?, &["Opacity", "Scale"], Motion::Panels.ms(MUTE_FADE_MS))?;
             self.rows.push(row);
             self.fill_app(gfx, i, 0, 0)?;
         }
@@ -3371,7 +3372,7 @@ fn vertical_veil(ctx: &ID2D1DeviceContext, w: f32, h: f32, cover: bool) -> Resul
 }
 
 fn span(ms: i64) -> windows::Foundation::TimeSpan {
-    windows::Foundation::TimeSpan { Duration: ms * 10_000 }
+    Motion::Panels.span(ms)
 }
 
 /// One line of `text`, cut with an ellipsis to `max_w` DIPs.
