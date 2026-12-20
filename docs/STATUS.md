@@ -2,6 +2,46 @@
 
 Last updated: 2026-12-20.
 
+## Clock & Calendar panel, update checker, interactive site, and adaptive bar fix (2026-12-20)
+
+- Clicking the top-bar clock now opens a native frosted-glass Clock &
+  Calendar flyout (`src/calendar.rs`, gated by `topbar.own_clock_panel`,
+  default `true`, with Windows notifications as fallback). It displays a
+  live tabular clock/date/timezone hero updated on `TIMER_CLOCK`, a 6×7
+  monthly calendar with locale-aware week starts (Monday in French, Sunday
+  in English), ISO-8601 week numbers, a cobalt today badge, conditional
+  Today jump pill, mouse-wheel and keyboard navigation (`Left`/`Right`,
+  `PageUp`/`PageDown`, `Home`/`T`, `Tab`, `Enter`/`Space`, `Escape`),
+  optional DST-aware world clocks (`topbar.world_clocks`), and quick
+  Notifications / Date & time actions. Off-screen captures are supported
+  via `--shot calendar`.
+- Added a native WinHTTP GitHub Releases update checker (`src/updater.rs`,
+  zero extra crates, strict RFC 8259 JSON parser, origin-validated URLs,
+  and 6-hour cooldown stored in `state.toml`). Automatic checks run once
+  10 seconds after startup when `general.check_updates` is enabled.
+  Settings -> General now includes an interactive Updates card with live
+  status, Check now, Download (installer with release-page fallback), and
+  Release notes actions (keyboard-navigable via `Tab` and `Enter`/`Space`,
+  previewable off-screen via `--shot settings:general-update`), and an
+  available update also adds an entry to the bar menu.
+- Fixed adaptive top-bar streaking over wallpapered/illustrated titlebars
+  and wide active tabs (`src/topbar.rs`): `keep_background` now measures
+  block-level row complexity to flatten multi-color artwork and textured
+  backdrops to the dominant background color, strips anti-aliased halos
+  and neon side borders around interior active tabs, preserves sidebars,
+  2–3 pane splits, lone dividers, and gentle gradients, and fingerprints
+  the filtered row to avoid redundant cross-fades on tab switches.
+- Upgraded the bilingual (English/French) interactive website tour and
+  user guide (`site/**`, `docs/GUIDE.md`, `scripts/build-site.py`) with
+  interactive Hardware Detail and Clock & Calendar top-bar popovers, Stage
+  pointer edge auto-turn, searchable Settings with independent animation
+  speed sliders and update-check demo, an 8-step guided tour, and a full
+  French guide section. `python scripts/build-site.py` stages 20
+  content-hashed public files in `target/pages`.
+- 407 workspace tests pass (381 `taskless` + 26 `taskless-monitor`);
+  debug and release Clippy (`--all-targets --locked -D warnings`) are
+  clean.
+
 ## Hardware detail panels and full-screen dock drag fix (2026-12-20)
 
 - Clicking any hardware stat pill in the top bar (CPU, GPU/VRAM, RAM,
