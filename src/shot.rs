@@ -27,9 +27,23 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 const CLASS: PCWSTR = w!("TasklessShot");
+const SETTINGS_CLASS: PCWSTR = w!("TasklessShotSettings");
 
 unsafe extern "system" fn plain(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+unsafe extern "system" fn settings_plain(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCCALCSIZE => LRESULT(0),
+        WM_NCHITTEST => LRESULT(crate::settings::hit_test(hwnd, lp) as isize),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
 }
 
 fn pump(ms: u64) {
@@ -126,6 +140,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let what = args.first().map(String::as_str).unwrap_or("start");
     crate::win::OUT_OF_SIGHT.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::win::register_class(CLASS, Some(plain))?;
+    crate::win::register_class(SETTINGS_CLASS, Some(settings_plain))?;
     let gfx = Gfx::new(false)?;
     let mut config = Config::default();
     let en = std::env::var("TASKLESS_PREVIEW_LANG").is_ok_and(|l| l.eq_ignore_ascii_case("en"));
@@ -177,7 +192,7 @@ pub fn run(args: &[String]) -> Result<()> {
             };
             let mut win = crate::settings::Settings::open(
                 &gfx,
-                CLASS,
+                SETTINGS_CLASS,
                 &config,
                 lang,
                 crate::settings::OpenOptions {

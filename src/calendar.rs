@@ -734,21 +734,35 @@ fn clean_tz_key_label(key: &str) -> String {
 }
 
 fn resolve_world_clock_tz(entry: &str) -> Option<(String, DynamicTimeZoneInformation)> {
-    let raw = entry.trim();
-    if raw.is_empty() {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
         return None;
     }
+    let (custom_label, raw) = match trimmed.split_once('=') {
+        Some((lbl, zone)) => {
+            let lbl = lbl.trim();
+            let zone = zone.trim();
+            if zone.is_empty() {
+                return None;
+            }
+            ((!lbl.is_empty()).then_some(lbl), zone)
+        }
+        None => (None, trimmed),
+    };
     let catalog = tz_catalog();
     let norm = normalize_lookup(raw);
 
     if let Some((win_key, canonical_label)) = city_alias(&norm)
         && let Some(&idx) = catalog.by_key.get(&win_key.to_ascii_lowercase())
     {
-        // Preserve user's spelling (e.g. "Londres", "Montréal", "Dubaï") unless it's an IANA path or all-lowercase.
-        let label = if raw.contains('/') || !raw.chars().any(char::is_uppercase) {
-            canonical_label.to_string()
-        } else {
-            raw.to_string()
+        // Preserve custom label or user's spelling (e.g. "Londres", "Montréal", "Dubaï")
+        // unless it's an IANA path or all-lowercase.
+        let label = match custom_label {
+            Some(lbl) => lbl.to_string(),
+            None if raw.contains('/') || !raw.chars().any(char::is_uppercase) => {
+                canonical_label.to_string()
+            }
+            None => raw.to_string(),
         };
         return Some((label, catalog.entries[idx]));
     }
@@ -756,13 +770,19 @@ fn resolve_world_clock_tz(entry: &str) -> Option<(String, DynamicTimeZoneInforma
     let raw_lower = raw.to_ascii_lowercase();
     if let Some(&idx) = catalog.by_key.get(&raw_lower) {
         let info = catalog.entries[idx];
-        let key = wide_z(&info.time_zone_key_name);
-        return Some((clean_tz_key_label(&key), info));
+        let label = custom_label.map(str::to_string).unwrap_or_else(|| {
+            let key = wide_z(&info.time_zone_key_name);
+            clean_tz_key_label(&key)
+        });
+        return Some((label, info));
     }
     if let Some(&idx) = catalog.by_name.get(&raw_lower) {
         let info = catalog.entries[idx];
-        let key = wide_z(&info.time_zone_key_name);
-        return Some((clean_tz_key_label(&key), info));
+        let label = custom_label.map(str::to_string).unwrap_or_else(|| {
+            let key = wide_z(&info.time_zone_key_name);
+            clean_tz_key_label(&key)
+        });
+        return Some((label, info));
     }
     None
 }
@@ -2714,5 +2734,29 @@ mod tests {
         assert!(y >= work.top + 8);
         assert_eq!(rect.left, x - SHADOW as i32);
         assert_eq!(rect.top, y - SHADOW as i32);
+    }
+
+    #[test]
+    fn world_clock_supports_label_equals_zone_syntax() {
+        let (label, tz) = resolve_world_clock_tz("Paris=Romance Standard Time")
+            .expect("documented Label=TimeZone syntax must resolve");
+        assert_eq!(label, "Paris");
+        assert_eq!(wide_z(&tz.time_zone_key_name), "Romance Standard Time");
+
+        let (label2, tz2) = resolve_world_clock_tz("  Bureau = Tokyo  ")
+            .expect("Label=City alias must resolve");
+        assert_eq!(label2, "Bureau");
+        assert_eq!(wide_z(&tz2.time_zone_key_name), "Tokyo Standard Time");
+
+        let (label3, _) = resolve_world_clock_tz("Home=America/New_York")
+            .expect("Label=IANA alias must resolve");
+        assert_eq!(label3, "Home");
+
+        let (fallback_lbl, _) = resolve_world_clock_tz("=Tokyo")
+            .expect("empty label before '=' should fall back to canonical label");
+        assert_eq!(fallback_lbl, "Tokyo");
+
+        assert!(resolve_world_clock_tz("Paris=").is_none());
+        assert!(resolve_world_clock_tz("Paris=No Such Zone 999").is_none());
     }
 }

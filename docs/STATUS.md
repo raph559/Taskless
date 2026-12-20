@@ -38,7 +38,7 @@ Last updated: 2026-12-20.
   speed sliders and update-check demo, an 8-step guided tour, and a full
   French guide section. `python scripts/build-site.py` stages 20
   content-hashed public files in `target/pages`.
-- 407 workspace tests pass (381 `taskless` + 26 `taskless-monitor`);
+- 408 workspace tests pass (382 `taskless` + 26 `taskless-monitor`);
   debug and release Clippy (`--all-targets --locked -D warnings`) are
   clean.
 

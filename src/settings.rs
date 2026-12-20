@@ -684,10 +684,17 @@ impl Settings {
             return;
         }
         self.update_status = status;
-        if self.update_block.is_some()
-            && let Err(e) = self.refresh_page(gfx).and_then(|_| self.update_hover())
-        {
-            crate::log!("settings update status: {e}");
+        if self.update_block.is_some() {
+            let reveal = matches!(self.update_status, UpdateStatus::Available(_));
+            let result = self.refresh_page(gfx).and_then(|_| {
+                if reveal {
+                    self.ensure_update_visible(false)?;
+                }
+                self.update_hover()
+            });
+            if let Err(e) = result {
+                crate::log!("settings update status: {e}");
+            }
         }
     }
 
