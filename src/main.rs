@@ -40,6 +40,7 @@ mod shot;
 mod state;
 mod topbar;
 mod tray;
+mod updater;
 mod welcome;
 mod win;
 
