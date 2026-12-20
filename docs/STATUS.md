@@ -1,6 +1,35 @@
 # Status
 
-Last updated: 2026-12-19.
+Last updated: 2026-12-20.
+
+## Tester feedback: pins, search, icons, speeds, settings (2026-12-20)
+
+- A pin made from an updater's shortcut holds its app's windows. Checked
+  with `--diagnose` on an installed Squirrel app whose shortcut names the
+  launcher, and with a pin to a version folder since removed.
+- The Start menu's search has the caret, selection, clipboard and mouse
+  of Taskless Search. Both, and the settings window, share
+  src/search/field.rs.
+- Six kinds of animation can have a speed of their own. Timed in the
+  compositor with `--shot speeds`: a 300 ms animation took 631 ms at
+  0.5× and 165 ms at 2×, whatever the general speed.
+- The settings window finds settings by typing. Cards have titles, and
+  settings without effect leave their page. Checked out of sight with
+  `--shot`, in French and English.
+- Desktop icons: reserving 330 pixels on a 1080-pixel screen made
+  Explorer (build 26300.10251) bring back an old arrangement: 22 of 23
+  icons changed place, 14 of them screens. The keeper put them back in
+  their cells in two passes. With the strip gone, none differed from the
+  start. Quitting and starting the installed build also kept all 23 in
+  their cells. Not tried: a game changing the resolution, and
+  Windows shut down with icons moved.
+- After a sign-in, Explorer kept its main taskbar in z-order band 6. It
+  stayed visible over the dock and its strip stayed reserved, since
+  `EnumWindows` did not list it. It is now found by class. While it is in
+  that band the tray host cannot come first, and other apps' tray icons
+  may be missing from the top bar.
+- 313 workspace tests pass, Clippy is clean. These changes are in no
+  release yet.
 
 ## Sound and Control Center without a player (2026-12-19)
 
