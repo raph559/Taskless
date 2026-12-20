@@ -8,16 +8,23 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
+/// Explorer's taskbars, the main one first. Found by class:
+/// `EnumWindows` leaves out a taskbar that Explorer has raised into one of
+/// the shell's own z-order bands, where it can stay after sign-in. It was
+/// then neither hidden nor were its strips given back.
 pub fn windows() -> Vec<HWND> {
-    unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> BOOL {
-        if is_taskbar(hwnd) {
-            unsafe { (*(data.0 as *mut Vec<HWND>)).push(hwnd) };
-        }
-        TRUE
-    }
     let mut out = Vec::new();
-    unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut after = None;
+        while let Ok(h) = unsafe { FindWindowExW(None, after, class, None) } {
+            if out.contains(&h) {
+                break;
+            }
+            if is_explorer(h) {
+                out.push(h);
+            }
+            after = Some(h);
+        }
     }
     out
 }
@@ -72,14 +79,7 @@ pub fn explorer_tray() -> Option<HWND> {
 }
 
 fn primary() -> Option<HWND> {
-    let mut after: Option<HWND> = None;
-    loop {
-        let h = unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), None) }.ok()?;
-        if is_explorer(h) {
-            return Some(h);
-        }
-        after = Some(h);
-    }
+    windows().into_iter().find(|&h| class_of(h) == "Shell_TrayWnd")
 }
 
 pub fn autohide() -> bool {
