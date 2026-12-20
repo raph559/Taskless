@@ -26,6 +26,8 @@ sources = (
     "docs/screenshots/taskless.webp",
     "docs/screenshots/taskless-still.webp",
     "docs/screenshots/mixer.webp",
+    "docs/screenshots/hardware-panels.png",
+    "docs/screenshots/calendar.png",
 )
 
 output.mkdir(parents=True, exist_ok=True)

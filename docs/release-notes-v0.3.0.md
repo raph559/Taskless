@@ -2,8 +2,12 @@ Taskless 0.3.0 adds hardware and calendar panels to the top bar, checks for upda
 
 ## Top bar panels
 
+![The CPU, GPU, memory and network panels with sample data](https://raph559.github.io/Taskless/hardware-panels.png)
+
 - **Hardware** — Click CPU, GPU, VRAM, RAM or the network rate for a glass panel: a 60-second graph you can scrub, per-core load, GPU temperature, power and clocks, link speed and totals, and the busiest processes. Processes are read only while a panel is open.
 - **Clock and calendar** — Click the clock for the date, your time zone in your language, optional world clocks (`topbar.world_clocks`) and shortcuts to notifications and date settings. Months slide in from their side; click the month's name to pick a month, then a year.
+
+![The calendar panel with world clocks, and its month picker](https://raph559.github.io/Taskless/calendar.png)
 
 ## Updates
 
