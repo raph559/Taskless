@@ -1317,7 +1317,6 @@ impl TopBar {
     }
 
     /// Bottom-centre screen point under the specific stat pill at client `x_px`.
-    #[allow(dead_code)]
     pub fn pill_anchor(&self, x_px: i32) -> Option<POINT> {
         let mut wr = RECT::default();
         unsafe {

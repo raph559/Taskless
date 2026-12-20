@@ -36,7 +36,6 @@ use windows::core::*;
 use windows_numerics::Vector3;
 
 /// Duration of the panel's closing animation in milliseconds (scaled by `Motion::Panels`).
-#[allow(dead_code)]
 pub const CLOSE_MS: i64 = 120;
 
 const OPEN_MS: i64 = 190;
@@ -118,7 +117,6 @@ const KINDS: [Kind; 4] = [Kind::Cpu, Kind::Gpu, Kind::Memory, Kind::Network];
 
 type Rect = (f32, f32, f32, f32);
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Cpu,
@@ -158,7 +156,6 @@ impl Kind {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProcessRow {
     pub name: String,
@@ -166,7 +163,6 @@ pub struct ProcessRow {
     pub share: f32,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CpuData {
     pub name: String,
@@ -177,7 +173,6 @@ pub struct CpuData {
     pub top_processes: Vec<ProcessRow>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuCard {
     pub name: String,
@@ -192,14 +187,12 @@ pub struct GpuCard {
     pub history: Vec<f32>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuData {
     pub cards: Vec<GpuCard>,
     pub top_processes: Vec<ProcessRow>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MemoryData {
     pub used_bytes: u64,
@@ -212,7 +205,6 @@ pub struct MemoryData {
     pub top_processes: Vec<ProcessRow>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetworkData {
     pub connected: bool,
@@ -227,7 +219,6 @@ pub struct NetworkData {
     pub tx_history: Vec<f64>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Data {
     pub cpu: CpuData,
@@ -236,7 +227,6 @@ pub struct Data {
     pub network: NetworkData,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
@@ -1246,7 +1236,6 @@ fn span(ms: i64) -> windows::Foundation::TimeSpan {
 // HardwarePanel
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 pub struct HardwarePanel {
     pub hwnd: HWND,
     lang: Lang,
@@ -1277,7 +1266,6 @@ pub struct HardwarePanel {
     _target: DesktopWindowTarget,
 }
 
-#[allow(dead_code)]
 impl HardwarePanel {
     pub fn open(
         gfx: &Gfx,
@@ -1306,13 +1294,18 @@ impl HardwarePanel {
         };
 
         let layout = compute_layout(kind, data, 0);
-        let (mut window, _panel_x, _panel_y) = place_window(anchor, work, layout.height, s);
+        let (window, _panel_x, _panel_y) = place_window(anchor, work, layout.height, s);
         let raw_window_left = window.left;
         #[cfg(debug_assertions)]
-        if crate::win::OUT_OF_SIGHT.load(std::sync::atomic::Ordering::Relaxed) {
-            window.left += 12_000;
-            window.right += 12_000;
-        }
+        let window = if crate::win::OUT_OF_SIGHT.load(std::sync::atomic::Ordering::Relaxed) {
+            RECT {
+                left: window.left + 12_000,
+                right: window.right + 12_000,
+                ..window
+            }
+        } else {
+            window
+        };
 
         let hwnd = crate::win::create_surface_window(class, "Taskless Hardware", window)?;
         let (target, root) = gfx.target(hwnd)?;
@@ -1705,6 +1698,13 @@ impl HardwarePanel {
             }
             self.hwnd = HWND::default();
         }
+    }
+
+    /// A panel point (DIPs) in window pixels.
+    #[cfg(debug_assertions)]
+    pub fn window_point(&self, (x, y): (f32, f32)) -> (i32, i32) {
+        let m = self.px(SHADOW);
+        ((x * self.s + m).round() as i32, (y * self.s + m).round() as i32)
     }
 
     // -----------------------------------------------------------------------
@@ -2852,8 +2852,7 @@ impl HardwarePanel {
 }
 
 /// Synthetic hardware dataset for off-screen `--shot hardware:...` previews in debug builds.
-#[cfg(debug_assertions)]
-#[allow(dead_code)]
+#[cfg(any(debug_assertions, test))]
 pub fn demo_data() -> Data {
     let cpu_history: Vec<f32> = (0..60)
         .map(|i| {

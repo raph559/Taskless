@@ -668,7 +668,6 @@ pub fn rate(bytes_per_sec: f64, lang: Lang) -> String {
 
 /// Human-readable binary byte size (`o/Ko/Mo/Go/To` in French, `B/KB/MB/GB/TB`
 /// in English).
-#[allow(dead_code)]
 pub fn bytes(b: u64, lang: Lang) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -761,7 +760,6 @@ pub fn power_w(w: f32, lang: Lang) -> String {
 
 /// Exact percentage for detail panels (`12,4 %` / `12.4%`, or `12 %` / `12%`
 /// when whole).
-#[allow(dead_code)]
 pub fn percent_exact(v: f32, lang: Lang) -> String {
     let clamped = if v.is_finite() {
         v.clamp(0.0, 100.0) as f64
@@ -836,10 +834,12 @@ mod tests {
                 usage: 12.4,
                 per_core: vec![],
                 frequency_mhz: Some(5403.0),
+                ..Default::default()
             },
             memory: MemoryStats {
                 used_bytes: 46,
                 total_bytes: 100,
+                ..Default::default()
             },
             gpus: vec![GpuStats {
                 name: "RTX".into(),
@@ -853,7 +853,9 @@ mod tests {
             network: NetworkStats {
                 rx_bytes_per_sec: 24_300_000.0,
                 tx_bytes_per_sec: 850.0,
+                ..Default::default()
             },
+            ..Default::default()
         }
     }
 

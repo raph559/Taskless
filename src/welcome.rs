@@ -2093,14 +2093,15 @@ fn preview_stats(c: &Choices, examples: bool) -> Vec<String> {
         use taskless_monitor::{CpuStats, GpuStats, MemoryStats, NetworkStats, Snapshot};
         let sample = Snapshot {
             cpu: CpuStats { usage: 8., ..Default::default() },
-            memory: MemoryStats { used_bytes: 11 << 30, total_bytes: 32 << 30 },
+            memory: MemoryStats { used_bytes: 11 << 30, total_bytes: 32 << 30, ..Default::default() },
             gpus: vec![GpuStats {
                 usage: 12.,
                 temperature_c: Some(42.),
                 dedicated_used_bytes: 3200 << 20,
                 ..Default::default()
             }],
-            network: NetworkStats { rx_bytes_per_sec: 1_400_000., tx_bytes_per_sec: 86_000. },
+            network: NetworkStats { rx_bytes_per_sec: 1_400_000., tx_bytes_per_sec: 86_000., ..Default::default() },
+            ..Default::default()
         };
         return c.modules().iter()
             .filter_map(|m| crate::format::module(m, &sample, c.lang))

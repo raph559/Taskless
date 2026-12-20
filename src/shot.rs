@@ -1,7 +1,8 @@
 //! Debug builds: pictures of a panel driven by a script, in a window far
 //! from every screen, beside a running Taskless and without its data.
 //!
-//! `taskless --shot start <step>...` or `--shot settings[:<section>]`.
+//! `taskless --shot start <step>...`, `--shot settings[:<section>]`, or
+//! `--shot hardware[:cpu|gpu|ram|net]`.
 //! `--shot speeds` times an animation at several speeds. `--shot icons`
 //! checks the icon keeper on the real desktop, for five seconds.
 //! Steps: `text:<typed>`, `key:[ctrl+][shift+]<name>`, `press:x,y`,
@@ -116,6 +117,7 @@ fn save(gfx: &Gfx, window: HWND, path: &str) -> Result<()> {
 enum Panel {
     Start(Box<crate::start::StartPanel>),
     Settings(Box<crate::settings::Settings>),
+    Hardware(Box<crate::hardware::HardwarePanel>, Box<crate::hardware::Data>),
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -161,7 +163,27 @@ pub fn run(args: &[String]) -> Result<()> {
                 &gfx, CLASS, &config, lang, section, None, false,
             )?))
         }
-        _ => return Err(Error::new(E_INVALIDARG, "start or settings")),
+        ("hardware", tab) => {
+            let kind = match tab.to_ascii_lowercase().as_str() {
+                "" | "cpu" => crate::hardware::Kind::Cpu,
+                "gpu" => crate::hardware::Kind::Gpu,
+                "ram" | "mem" | "memory" => crate::hardware::Kind::Memory,
+                "net" | "network" => crate::hardware::Kind::Network,
+                _ => return Err(Error::new(E_INVALIDARG, "cpu, gpu, ram, or net")),
+            };
+            let data = crate::hardware::demo_data();
+            let panel = crate::hardware::HardwarePanel::open(
+                &gfx,
+                CLASS,
+                &config,
+                lang,
+                POINT { x: 600, y: 38 },
+                kind,
+                &data,
+            )?;
+            Panel::Hardware(Box::new(panel), Box::new(data))
+        }
+        _ => return Err(Error::new(E_INVALIDARG, "start, settings, or hardware")),
     };
     pump(600);
     for step in &args[1..] {
@@ -177,6 +199,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 let hwnd = match &panel {
                     Panel::Start(p) => p.hwnd,
                     Panel::Settings(p) => p.hwnd,
+                    Panel::Hardware(p, _) => p.hwnd,
                 };
                 save(&gfx, hwnd, value)?;
                 println!("saved {value}");
@@ -186,6 +209,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     match &mut panel {
                         Panel::Start(p) => p.on_char(&gfx, unit)?,
                         Panel::Settings(p) => send(&gfx, (p, &mut config, lang), WM_CHAR, unit as usize, (0.0, 0.0)),
+                        Panel::Hardware(..) => {}
                     }
                 }
             }
@@ -204,6 +228,7 @@ pub fn run(args: &[String]) -> Result<()> {
                         "back" => vk = VK_BACK,
                         "tab" => vk = VK_TAB,
                         "enter" => vk = VK_RETURN,
+                        "space" => vk = VK_SPACE,
                         "esc" => vk = VK_ESCAPE,
                         letter => vk = VIRTUAL_KEY(letter.to_uppercase().bytes().next().unwrap_or(0) as u16),
                     }
@@ -220,6 +245,9 @@ pub fn run(args: &[String]) -> Result<()> {
                         unsafe { SetKeyboardState(&keys)? };
                         send(&gfx, (p, &mut config, lang), WM_KEYDOWN, vk.0 as usize, (0.0, 0.0));
                         unsafe { SetKeyboardState(&[0u8; 256])? };
+                    }
+                    Panel::Hardware(p, data) => {
+                        let _ = p.on_key(&gfx, vk, data)?;
                     }
                 }
             }
@@ -247,9 +275,23 @@ pub fn run(args: &[String]) -> Result<()> {
                         send(&gfx, (p, &mut config, lang), msg, 0, pair());
                     }
                 }
+                Panel::Hardware(p, data) => {
+                    if verb != "wheel" {
+                        let (x, y) = p.window_point(pair());
+                        match verb {
+                            "release" => {
+                                let _ = p.on_click(&gfx, x, y, data)?;
+                            }
+                            _ => p.on_mouse_move(&gfx, x, y, data)?,
+                        }
+                    }
+                }
             },
             _ => println!("unknown step {step}"),
         }
+    }
+    if let Panel::Hardware(mut p, _) = panel {
+        p.destroy();
     }
     Ok(())
 }

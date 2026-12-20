@@ -200,6 +200,8 @@ const TIMER_BT: usize = 76;
 const TIMER_WORKAREA_SETTLED: usize = 77;
 const TIMER_SCALING: usize = 78;
 const TIMER_PLACEMENT: usize = 79;
+/// The hardware detail panel has faded out: destroyed.
+const TIMER_HARDWARE_GONE: usize = 80;
 /// How long a Bluetooth device has to connect or disconnect.
 const BT_ANSWER: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long the failure stays said in its row.
@@ -659,6 +661,7 @@ struct App {
     running_before: HashMap<String, AppInfo>,
     active_app: String,
     snapshot: Snapshot,
+    history: taskless_monitor::History,
     stats: Receiver<Snapshot>,
     monitor: Option<taskless_monitor::Monitor>,
     taskbar_created: u32,
@@ -758,6 +761,9 @@ struct App {
     /// The Control Center, and those fading out.
     control: Option<crate::control::ControlCenter>,
     closing_controls: Vec<crate::control::ControlCenter>,
+    /// The hardware detail panel, and those fading out.
+    hardware: Option<crate::hardware::HardwarePanel>,
+    closing_hardware: Vec<crate::hardware::HardwarePanel>,
     /// The default sound output and the media session (for the Control
     /// Center and the bar's sound icon).
     output: Option<crate::shell::media::Output>,
@@ -1084,6 +1090,7 @@ impl App {
             running_before: HashMap::new(),
             active_app: String::new(),
             snapshot: Snapshot::default(),
+            history: taskless_monitor::History::new(),
             stats,
             monitor: Some(monitor),
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
@@ -1130,6 +1137,8 @@ impl App {
             search_hotkey: false,
             control: None,
             closing_controls: Vec::new(),
+            hardware: None,
+            closing_hardware: Vec::new(),
             output: None,
             media: None,
             radios: None,
@@ -1970,6 +1979,29 @@ impl App {
             });
             if !on_ours {
                 self.close_control();
+            }
+        }
+        if what == PRESS && self.hardware.is_some() {
+            let on_ours = self.hardware.as_ref().is_some_and(|h| {
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(h.hwnd, &mut r) }.is_ok()
+                    && pt.x >= r.left
+                    && pt.x < r.right
+                    && pt.y >= r.top
+                    && pt.y < r.bottom
+            }) || self.bars.iter().any(|b| {
+                let mut c = pt;
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(b.hwnd, &mut r) }.is_ok()
+                    && pt.x >= r.left
+                    && pt.x < r.right
+                    && pt.y >= r.top
+                    && pt.y < r.bottom
+                    && unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(b.hwnd, &mut c) }.as_bool()
+                    && matches!(b.zone_at(c.x, c.y), Some(Zone::Stat(_)))
+            });
+            if !on_ours {
+                self.close_hardware();
             }
         }
         // Start does not take focus from its submenus. Dismiss them on an
@@ -3089,6 +3121,8 @@ impl App {
             || self.start.as_ref().is_some_and(|p| p.hwnd == hwnd)
             || self.search.as_ref().is_some_and(|p| p.hwnd == hwnd)
             || self.control.as_ref().is_some_and(|c| c.hwnd == hwnd)
+            || self.hardware.as_ref().is_some_and(|h| h.hwnd == hwnd)
+            || self.closing_hardware.iter().any(|h| h.hwnd == hwnd)
             || self.osd.as_ref().is_some_and(|o| o.hwnd == hwnd)
             || self.settings.as_ref().is_some_and(|s| s.hwnd == hwnd)
             || self.switcher.as_ref().is_some_and(|s| s.hwnd == hwnd)
@@ -3351,6 +3385,7 @@ impl App {
 
     fn rebuild(&mut self, reason: Rebuild) {
         self.close_search(true);
+        self.close_hardware();
         if reason == Rebuild::Displays {
             self.close_switcher(true);
             self.stills.clear();
@@ -3415,6 +3450,15 @@ impl App {
         self.set_search_shortcut(false);
         self.search = None;
         self.closing_searches.clear();
+        if let Some(mut h) = self.hardware.take() {
+            h.destroy();
+        }
+        for mut h in self.closing_hardware.drain(..) {
+            h.destroy();
+        }
+        if let Some(m) = &self.monitor {
+            m.set_details(false);
+        }
         self.displays.unregister(self.host);
         self.close_settings();
         crate::shell::elevated::quit();
@@ -3969,8 +4013,22 @@ impl App {
                     done(0)
                 }
                 WM_APP_STATS => {
-                    if let Some(s) = self.stats.try_iter().last() {
+                    let mut latest = None;
+                    for s in self.stats.try_iter() {
+                        self.history.push(&s);
+                        latest = Some(s);
+                    }
+                    if let Some(s) = latest {
                         self.snapshot = s;
+                        if self.hardware.is_some() {
+                            let data = self.hardware_data();
+                            if let Some(hw) = self.hardware.as_mut()
+                                && let Err(e) = hw.update(&self.gfx, &data)
+                            {
+                                crate::log!("hardware panel: {e}");
+                                self.close_hardware();
+                            }
+                        }
                         // An 8-row read, well under a millisecond, and only
                         // while such an app is below a bar.
                         if self.bar_over_varying && self.bar_color_checks == 0 {
@@ -4461,6 +4519,14 @@ impl App {
                                 c.destroy();
                             }
                         }
+                        TIMER_HARDWARE_GONE => {
+                            unsafe {
+                                let _ = KillTimer(Some(self.host), TIMER_HARDWARE_GONE);
+                            }
+                            for mut h in self.closing_hardware.drain(..) {
+                                h.destroy();
+                            }
+                        }
                         #[cfg(debug_assertions)]
                         TIMER_DEMO_CONTROL => {
                             unsafe {
@@ -4793,6 +4859,9 @@ impl App {
         }
         if self.control.as_ref().is_some_and(|c| c.hwnd == hwnd) {
             return self.handle_control(msg, wp, lp);
+        }
+        if self.hardware.as_ref().is_some_and(|h| h.hwnd == hwnd) {
+            return self.handle_hardware(msg, wp, lp);
         }
         if self.peek.as_ref().is_some_and(|p| p.hwnd == hwnd) {
             return self.handle_peek(msg, lp);
@@ -5223,6 +5292,11 @@ impl App {
                     } else if !just_closed {
                         self.open_tray_menu(i);
                     }
+                } else if let Some(Zone::Stat(kind)) = zone {
+                    let anchor = self.bars[i]
+                        .pill_anchor(x)
+                        .unwrap_or_else(|| self.bars[i].zone_centre(Zone::Stat(kind)));
+                    self.toggle_hardware(stat_kind_to_hardware(kind), anchor);
                 } else {
                     self.click_bar_zone(zone);
                 }
@@ -6467,13 +6541,6 @@ impl App {
                 self.open_start(None, at, true);
             }
             Some(Zone::Start) => apps::win_shortcut(None),
-            Some(Zone::Stat(_)) => {
-                let ok = apps::try_launch("taskmgr.exe");
-                crate::log!(
-                    "click: Task Manager -> {}",
-                    if ok { "ok" } else { "refused" }
-                );
-            }
             Some(z @ (Zone::Sound | Zone::Control | Zone::Network)) if self.config.general.own_control_center => {
                 let mut at = POINT::default();
                 unsafe {
@@ -7116,6 +7183,7 @@ impl App {
         else {
             return;
         };
+        self.close_hardware();
         // The icons in the model's order (the icons style groups an app's
         // windows).
         let icons = model
@@ -7861,6 +7929,7 @@ impl App {
             _ => None,
         };
         self.close_menu(false);
+        self.close_hardware();
         self.close_peek();
         // The hidden tray icons come as a small grid of images, as on
         // Windows; everything else is a list.
@@ -7997,6 +8066,7 @@ impl App {
             return;
         }
         self.close_menu(false);
+        self.close_hardware();
         self.close_peek();
         self.start_files_query.clear();
         match crate::start::StartPanel::open(
@@ -8493,6 +8563,7 @@ impl App {
         };
         self.close_menu(false);
         self.close_start(false);
+        self.close_hardware();
         // The panel shows the volume: the indicator goes.
         if let Some(o) = self.osd.as_mut() {
             let _ = o.hide(&self.gfx);
@@ -9005,6 +9076,159 @@ impl App {
         };
         if let Some(a) = action {
             self.control_action(a);
+        }
+        done
+    }
+
+    fn hardware_data(&self) -> crate::hardware::Data {
+        build_hardware_data(&self.snapshot, &self.history, self.lang)
+    }
+
+    fn toggle_hardware(&mut self, kind: crate::hardware::Kind, anchor: POINT) {
+        if let Some(hw) = &self.hardware
+            && hw.kind() == kind
+        {
+            self.close_hardware();
+            return;
+        }
+        let was_open = self.hardware.is_some();
+        self.retire_hardware();
+        self.close_control();
+        self.close_menu(false);
+        self.close_start(false);
+        self.close_search(false);
+        self.close_peek();
+        let data = self.hardware_data();
+        match crate::hardware::HardwarePanel::open(
+            &self.gfx,
+            SURFACE_CLASS,
+            &self.config,
+            self.lang,
+            anchor,
+            kind,
+            &data,
+        ) {
+            Ok(hw) => {
+                self.hardware = Some(hw);
+                if !was_open
+                    && let Some(m) = &self.monitor
+                {
+                    m.set_details(true);
+                }
+            }
+            Err(e) => {
+                crate::log!("hardware panel: {e}");
+                if was_open
+                    && let Some(m) = &self.monitor
+                {
+                    m.set_details(false);
+                }
+            }
+        }
+    }
+
+    fn retire_hardware(&mut self) {
+        let Some(mut h) = self.hardware.take() else {
+            return;
+        };
+        match h.close(&self.gfx) {
+            Ok(()) => {
+                self.closing_hardware.push(h);
+                unsafe {
+                    SetTimer(
+                        Some(self.host),
+                        TIMER_HARDWARE_GONE,
+                        Motion::Panels.wait(crate::hardware::CLOSE_MS as u64) + 30,
+                        None,
+                    );
+                }
+            }
+            Err(_) => h.destroy(),
+        }
+    }
+
+    pub(super) fn close_hardware(&mut self) {
+        if self.hardware.is_none() {
+            return;
+        }
+        if let Some(m) = &self.monitor {
+            m.set_details(false);
+        }
+        self.retire_hardware();
+    }
+
+    fn hardware_action(&mut self, action: crate::hardware::Action) {
+        use crate::hardware::Action;
+        match action {
+            Action::None => {}
+            Action::Switched(kind) => {
+                crate::log!("hardware panel: switched to {kind:?}");
+            }
+            Action::OpenTaskManager => {
+                self.close_hardware();
+                let ok = apps::try_launch("taskmgr.exe");
+                crate::log!(
+                    "hardware panel: Task Manager -> {}",
+                    if ok { "ok" } else { "refused" }
+                );
+            }
+            Action::Close => self.close_hardware(),
+        }
+    }
+
+    fn handle_hardware(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Outcome> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+        let (x, y) = (x_lparam(lp), y_lparam(lp));
+        let done = Some(Outcome::Done(LRESULT(0)));
+        let action = match msg {
+            WM_MOUSEACTIVATE => return Some(Outcome::Done(LRESULT(MA_NOACTIVATE as isize))),
+            WM_MOUSEMOVE => {
+                let data = self.hardware_data();
+                if let Some(hw) = self.hardware.as_mut()
+                    && let Err(e) = hw.on_mouse_move(&self.gfx, x, y, &data)
+                {
+                    crate::log!("hardware panel: {e}");
+                }
+                None
+            }
+            WM_MOUSELEAVE => {
+                let data = self.hardware_data();
+                if let Some(hw) = self.hardware.as_mut()
+                    && let Err(e) = hw.on_mouse_leave(&self.gfx, &data)
+                {
+                    crate::log!("hardware panel: {e}");
+                }
+                None
+            }
+            WM_LBUTTONUP => {
+                let data = self.hardware_data();
+                self.hardware
+                    .as_mut()
+                    .and_then(|hw| match hw.on_click(&self.gfx, x, y, &data) {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            crate::log!("hardware panel: {e}");
+                            None
+                        }
+                    })
+            }
+            WM_KEYDOWN => {
+                let data = self.hardware_data();
+                let vk = VIRTUAL_KEY(wp.0 as u16);
+                self.hardware
+                    .as_mut()
+                    .and_then(|hw| match hw.on_key(&self.gfx, vk, &data) {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            crate::log!("hardware panel: {e}");
+                            None
+                        }
+                    })
+            }
+            _ => return None,
+        };
+        if let Some(a) = action {
+            self.hardware_action(a);
         }
         done
     }
@@ -10297,6 +10521,138 @@ struct PendingSwitch {
     previous: Option<HWND>,
 }
 
+fn stat_kind_to_hardware(kind: topbar::StatKind) -> crate::hardware::Kind {
+    match kind {
+        topbar::StatKind::Cpu => crate::hardware::Kind::Cpu,
+        topbar::StatKind::Gpu => crate::hardware::Kind::Gpu,
+        topbar::StatKind::Memory => crate::hardware::Kind::Memory,
+        topbar::StatKind::Network => crate::hardware::Kind::Network,
+    }
+}
+
+fn finite_nonneg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn normalize_share(value: f32, peak: f32) -> f32 {
+    let v = finite_nonneg(value);
+    let p = finite_nonneg(peak);
+    if p > 0.0 { (v / p).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+fn build_hardware_data(
+    snapshot: &Snapshot,
+    history: &taskless_monitor::History,
+    lang: Lang,
+) -> crate::hardware::Data {
+    use crate::hardware::{CpuData, Data, GpuCard, GpuData, MemoryData, NetworkData, ProcessRow};
+
+    let cpu_peak = snapshot
+        .top_cpu
+        .iter()
+        .map(|p| finite_nonneg(p.cpu_percent))
+        .fold(0.0f32, f32::max);
+    let top_cpu = snapshot
+        .top_cpu
+        .iter()
+        .map(|p| ProcessRow {
+            name: p.name.clone(),
+            value_label: format::percent_exact(p.cpu_percent, lang),
+            share: normalize_share(p.cpu_percent, cpu_peak),
+        })
+        .collect();
+
+    let gpu_peak = snapshot
+        .top_gpu
+        .iter()
+        .map(|p| finite_nonneg(p.gpu_percent))
+        .fold(0.0f32, f32::max);
+    let top_gpu = snapshot
+        .top_gpu
+        .iter()
+        .map(|p| ProcessRow {
+            name: p.name.clone(),
+            value_label: format::percent_exact(p.gpu_percent, lang),
+            share: normalize_share(p.gpu_percent, gpu_peak),
+        })
+        .collect();
+
+    let mem_peak = snapshot
+        .top_memory
+        .iter()
+        .map(|p| p.memory_bytes)
+        .max()
+        .unwrap_or(0);
+    let top_memory = snapshot
+        .top_memory
+        .iter()
+        .map(|p| ProcessRow {
+            name: p.name.clone(),
+            value_label: format::bytes(p.memory_bytes, lang),
+            share: if mem_peak > 0 {
+                (p.memory_bytes as f64 / mem_peak as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            },
+        })
+        .collect();
+
+    let cards = snapshot
+        .gpus
+        .iter()
+        .enumerate()
+        .map(|(i, g)| GpuCard {
+            name: g.name.clone(),
+            integrated: g.integrated,
+            usage: g.usage,
+            vram_used_bytes: g.dedicated_used_bytes,
+            vram_total_bytes: g.dedicated_total_bytes,
+            temperature_c: g.temperature_c,
+            power_w: g.power_w,
+            fan_percent: g.fan_percent,
+            clock_mhz: g.clock_mhz,
+            history: history.gpu(i),
+        })
+        .collect();
+
+    Data {
+        cpu: CpuData {
+            name: snapshot.cpu.name.clone(),
+            usage: snapshot.cpu.usage,
+            frequency_mhz: snapshot.cpu.frequency_mhz,
+            per_core: snapshot.cpu.per_core.clone(),
+            history: history.cpu(),
+            top_processes: top_cpu,
+        },
+        gpu: GpuData {
+            cards,
+            top_processes: top_gpu,
+        },
+        memory: MemoryData {
+            used_bytes: snapshot.memory.used_bytes,
+            total_bytes: snapshot.memory.total_bytes,
+            available_bytes: snapshot.memory.available_bytes,
+            commit_used_bytes: snapshot.memory.commit_used_bytes,
+            commit_total_bytes: snapshot.memory.commit_total_bytes,
+            cached_bytes: snapshot.memory.cached_bytes,
+            history: history.memory(),
+            top_processes: top_memory,
+        },
+        network: NetworkData {
+            connected: snapshot.network.connected,
+            interface_name: snapshot.network.interface_name.clone(),
+            is_wifi: snapshot.network.is_wifi,
+            rx_bytes_per_sec: snapshot.network.rx_bytes_per_sec,
+            tx_bytes_per_sec: snapshot.network.tx_bytes_per_sec,
+            link_speed_bps: snapshot.network.link_speed_bps,
+            total_rx_bytes: snapshot.network.total_rx_bytes,
+            total_tx_bytes: snapshot.network.total_tx_bytes,
+            rx_history: history.net_rx(),
+            tx_history: history.net_tx(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::DockHold;
@@ -10430,5 +10786,263 @@ mod tests {
             RECT::default(),
             RECT::default(),
         ));
+    }
+
+    #[test]
+    fn stat_kind_maps_one_to_one_with_hardware_kind() {
+        use crate::hardware::Kind;
+        use crate::topbar::StatKind;
+
+        assert_eq!(super::stat_kind_to_hardware(StatKind::Cpu), Kind::Cpu);
+        assert_eq!(super::stat_kind_to_hardware(StatKind::Gpu), Kind::Gpu);
+        assert_eq!(super::stat_kind_to_hardware(StatKind::Memory), Kind::Memory);
+        assert_eq!(super::stat_kind_to_hardware(StatKind::Network), Kind::Network);
+    }
+
+    #[test]
+    fn hardware_data_maps_snapshot_history_and_normalizes_process_shares() {
+        use crate::format::Lang;
+        use taskless_monitor::{
+            CpuStats, GpuStats, History, MemoryStats, NetworkStats, ProcessUsage, Snapshot,
+        };
+
+        const GIB: u64 = 1u64 << 30;
+        const MIB: u64 = 1u64 << 20;
+
+        let first = Snapshot {
+            cpu: CpuStats {
+                usage: 12.0,
+                ..Default::default()
+            },
+            memory: MemoryStats {
+                used_bytes: 10 * GIB,
+                total_bytes: 32 * GIB,
+                ..Default::default()
+            },
+            gpus: vec![
+                GpuStats {
+                    usage: 25.0,
+                    ..Default::default()
+                },
+                GpuStats {
+                    usage: 4.0,
+                    ..Default::default()
+                },
+            ],
+            network: NetworkStats {
+                rx_bytes_per_sec: 500_000.0,
+                tx_bytes_per_sec: 100_000.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let second = Snapshot {
+            cpu: CpuStats {
+                name: "AMD Ryzen 9 7950X".into(),
+                usage: 36.5,
+                per_core: vec![20.0, 53.0],
+                frequency_mhz: Some(4850.0),
+            },
+            memory: MemoryStats {
+                used_bytes: 16 * GIB,
+                total_bytes: 32 * GIB,
+                available_bytes: 16 * GIB,
+                commit_used_bytes: 18 * GIB,
+                commit_total_bytes: 40 * GIB,
+                cached_bytes: 5 * GIB,
+            },
+            gpus: vec![
+                GpuStats {
+                    name: "NVIDIA GeForce RTX 4080".into(),
+                    integrated: false,
+                    usage: 64.0,
+                    dedicated_used_bytes: 6 * GIB,
+                    dedicated_total_bytes: 16 * GIB,
+                    temperature_c: Some(59.0),
+                    power_w: Some(142.5),
+                    fan_percent: Some(45.0),
+                    clock_mhz: Some(2520.0),
+                },
+                GpuStats {
+                    name: "AMD Radeon Graphics".into(),
+                    integrated: true,
+                    usage: 8.0,
+                    dedicated_used_bytes: 512 * MIB,
+                    dedicated_total_bytes: 2 * GIB,
+                    ..Default::default()
+                },
+            ],
+            network: NetworkStats {
+                rx_bytes_per_sec: 4_200_000.0,
+                tx_bytes_per_sec: 650_000.0,
+                connected: true,
+                interface_name: "Ethernet".into(),
+                is_wifi: false,
+                link_speed_bps: 1_000_000_000,
+                total_rx_bytes: 12 * GIB,
+                total_tx_bytes: 2 * GIB,
+            },
+            top_cpu: vec![
+                ProcessUsage {
+                    pid: 1,
+                    name: "rustc.exe".into(),
+                    cpu_percent: 24.0,
+                    ..Default::default()
+                },
+                ProcessUsage {
+                    pid: 2,
+                    name: "Code.exe".into(),
+                    cpu_percent: 12.0,
+                    ..Default::default()
+                },
+                ProcessUsage {
+                    pid: 3,
+                    name: "idle.exe".into(),
+                    cpu_percent: 0.0,
+                    ..Default::default()
+                },
+            ],
+            top_memory: vec![
+                ProcessUsage {
+                    pid: 10,
+                    name: "msedge.exe".into(),
+                    memory_bytes: 4 * GIB,
+                    ..Default::default()
+                },
+                ProcessUsage {
+                    pid: 11,
+                    name: "Code.exe".into(),
+                    memory_bytes: 2 * GIB,
+                    ..Default::default()
+                },
+                ProcessUsage {
+                    pid: 12,
+                    name: "dwm.exe".into(),
+                    memory_bytes: 512 * MIB,
+                    ..Default::default()
+                },
+            ],
+            top_gpu: vec![
+                ProcessUsage {
+                    pid: 20,
+                    name: "dwm.exe".into(),
+                    gpu_percent: 20.0,
+                    ..Default::default()
+                },
+                ProcessUsage {
+                    pid: 21,
+                    name: "msedge.exe".into(),
+                    gpu_percent: 5.0,
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let mut history = History::new();
+        history.push(&first);
+        history.push(&second);
+
+        let en = super::build_hardware_data(&second, &history, Lang::En);
+        assert_eq!(en.cpu.name, "AMD Ryzen 9 7950X");
+        assert_eq!(en.cpu.usage, 36.5);
+        assert_eq!(en.cpu.frequency_mhz, Some(4850.0));
+        assert_eq!(en.cpu.per_core, vec![20.0, 53.0]);
+        assert_eq!(en.cpu.history, vec![12.0, 36.5]);
+        assert_eq!(en.cpu.top_processes.len(), 3);
+        assert_eq!(en.cpu.top_processes[0].value_label, "24%");
+        assert!((en.cpu.top_processes[0].share - 1.0).abs() < 1e-6);
+        assert_eq!(en.cpu.top_processes[1].value_label, "12%");
+        assert!((en.cpu.top_processes[1].share - 0.5).abs() < 1e-6);
+        assert_eq!(en.cpu.top_processes[2].share, 0.0);
+
+        assert_eq!(en.gpu.cards.len(), 2);
+        assert_eq!(en.gpu.cards[0].name, "NVIDIA GeForce RTX 4080");
+        assert!(!en.gpu.cards[0].integrated);
+        assert_eq!(en.gpu.cards[0].vram_used_bytes, 6 * GIB);
+        assert_eq!(en.gpu.cards[0].vram_total_bytes, 16 * GIB);
+        assert_eq!(en.gpu.cards[0].temperature_c, Some(59.0));
+        assert_eq!(en.gpu.cards[0].power_w, Some(142.5));
+        assert_eq!(en.gpu.cards[0].fan_percent, Some(45.0));
+        assert_eq!(en.gpu.cards[0].clock_mhz, Some(2520.0));
+        assert_eq!(en.gpu.cards[0].history, vec![25.0, 64.0]);
+        assert!(en.gpu.cards[1].integrated);
+        assert_eq!(en.gpu.cards[1].history, vec![4.0, 8.0]);
+        assert_eq!(en.gpu.top_processes[0].value_label, "20%");
+        assert!((en.gpu.top_processes[0].share - 1.0).abs() < 1e-6);
+        assert_eq!(en.gpu.top_processes[1].value_label, "5%");
+        assert!((en.gpu.top_processes[1].share - 0.25).abs() < 1e-6);
+
+        assert_eq!(en.memory.used_bytes, 16 * GIB);
+        assert_eq!(en.memory.available_bytes, 16 * GIB);
+        assert_eq!(en.memory.commit_used_bytes, 18 * GIB);
+        assert_eq!(en.memory.commit_total_bytes, 40 * GIB);
+        assert_eq!(en.memory.cached_bytes, 5 * GIB);
+        assert_eq!(en.memory.history, vec![31.25, 50.0]);
+        assert_eq!(en.memory.top_processes[0].value_label, "4.0 GB");
+        assert!((en.memory.top_processes[0].share - 1.0).abs() < 1e-6);
+        assert_eq!(en.memory.top_processes[1].value_label, "2.0 GB");
+        assert!((en.memory.top_processes[1].share - 0.5).abs() < 1e-6);
+        assert_eq!(en.memory.top_processes[2].value_label, "512 MB");
+        assert!((en.memory.top_processes[2].share - 0.125).abs() < 1e-6);
+
+        assert!(en.network.connected);
+        assert_eq!(en.network.interface_name, "Ethernet");
+        assert!(!en.network.is_wifi);
+        assert_eq!(en.network.link_speed_bps, 1_000_000_000);
+        assert_eq!(en.network.total_rx_bytes, 12 * GIB);
+        assert_eq!(en.network.total_tx_bytes, 2 * GIB);
+        assert_eq!(en.network.rx_history, vec![500_000.0, 4_200_000.0]);
+        assert_eq!(en.network.tx_history, vec![100_000.0, 650_000.0]);
+
+        // French formatting for process labels uses comma decimals and octets.
+        let fr = super::build_hardware_data(&second, &history, Lang::Fr);
+        assert_eq!(fr.cpu.top_processes[0].value_label, "24 %");
+        assert_eq!(fr.memory.top_processes[0].value_label, "4,0 Go");
+        assert_eq!(fr.memory.top_processes[2].value_label, "512 Mo");
+    }
+
+    #[test]
+    fn hardware_process_share_normalization_handles_zero_and_non_finite_values() {
+        use crate::format::Lang;
+        use taskless_monitor::{History, ProcessUsage, Snapshot};
+
+        let snapshot = Snapshot {
+            top_cpu: vec![
+                ProcessUsage {
+                    pid: 1,
+                    name: "nan.exe".into(),
+                    cpu_percent: f32::NAN,
+                    ..Default::default()
+                },
+                ProcessUsage {
+                    pid: 2,
+                    name: "neg.exe".into(),
+                    cpu_percent: -5.0,
+                    ..Default::default()
+                },
+                ProcessUsage {
+                    pid: 3,
+                    name: "zero.exe".into(),
+                    cpu_percent: 0.0,
+                    ..Default::default()
+                },
+            ],
+            top_memory: vec![ProcessUsage {
+                pid: 4,
+                name: "empty.exe".into(),
+                memory_bytes: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let data = super::build_hardware_data(&snapshot, &History::new(), Lang::En);
+        for row in &data.cpu.top_processes {
+            assert!(row.share.is_finite());
+            assert!((0.0..=1.0).contains(&row.share));
+            assert_eq!(row.share, 0.0);
+        }
+        assert_eq!(data.memory.top_processes[0].share, 0.0);
+        assert_eq!(data.memory.top_processes[0].value_label, "0 B");
     }
 }
