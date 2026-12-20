@@ -12,6 +12,7 @@ use crate::config::{Color, Config};
 use crate::format::Lang;
 use crate::gfx::{self, Gfx, Glass, TextBlock, v2, v3};
 use crate::icon::IconImage;
+use crate::search::field::{Edit, Field};
 use crate::shell::apps::StartApp;
 use crate::shell::files::FoundFile;
 use std::collections::HashMap;
@@ -49,6 +50,8 @@ const SCROLL_MS: i64 = 170;
 /// Room inside the panel's edges, the search capsule's height.
 const PAD: f32 = 18.0;
 const SEARCH_H: f32 = 36.0;
+/// Where the search's text starts.
+const SEARCH_X: f32 = PAD + 40.0;
 /// The list: its top and height (a title, a row of pinned apps, a title
 /// and three rows of apps).
 const LIST_TOP: f32 = PAD + SEARCH_H + 8.0;
@@ -288,7 +291,10 @@ pub struct StartPanel {
     recent: Vec<StartApp>,
     apps: Vec<StartApp>,
     icons: HashMap<String, IconImage>,
-    query: String,
+    search: Field,
+    /// The arrows move among the apps: Up, Down or Tab went to them since
+    /// the search was last edited.
+    in_grid: bool,
     /// Files and folders found for the search (shown under the apps).
     files: Vec<FoundFile>,
     /// The apps shown in reading order, and the list's rows.
@@ -497,7 +503,8 @@ impl StartPanel {
             recent,
             apps,
             icons,
-            query: String::new(),
+            search: Field::default(),
+            in_grid: false,
             files: Vec::new(),
             shown,
             rows,
@@ -588,13 +595,13 @@ impl StartPanel {
             &self.pinned,
             &self.recent,
             &self.apps,
-            &self.query,
+            self.search.text(),
             titles(self.lang),
         );
         self.shown = shown;
         self.rows = rows;
         // Found files under the apps, while searching.
-        if !self.query.trim().is_empty() && !self.files.is_empty() {
+        if !self.query().trim().is_empty() && !self.files.is_empty() {
             self.rows.push(Row::Header(self.lang.t("files").to_string()));
             self.rows.extend((0..self.files.len()).map(Row::File));
         }
@@ -602,7 +609,7 @@ impl StartPanel {
 
     /// What the search is now.
     pub fn query(&self) -> &str {
-        &self.query
+        self.search.text()
     }
 
     /// The size the panel's file icons are drawn at, in pixels.
@@ -612,7 +619,7 @@ impl StartPanel {
 
     /// Files found for `query`: shown if it is still the search.
     pub fn set_files(&mut self, gfx: &Gfx, query: &str, files: Vec<FoundFile>) -> Result<()> {
-        if query != self.query {
+        if query != self.query() {
             return Ok(());
         }
         let selected = self.selected;
@@ -961,22 +968,50 @@ impl StartPanel {
     }
 
     /// A typed character goes to the search.
-    pub fn on_char(&mut self, gfx: &Gfx, c: char) -> Result<()> {
-        if c.is_control() {
-            return Ok(());
-        }
-        self.query.push(c);
-        self.searched(gfx)
+    pub fn on_char(&mut self, gfx: &Gfx, unit: u16) -> Result<()> {
+        if self.search.character(unit) { self.searched(gfx) } else { Ok(()) }
+    }
+
+    /// Whether a window point is on the search capsule.
+    pub fn on_field(&self, x: i32, y: i32) -> bool {
+        let (x, y) = ((x as f32 - self.m) / self.s, (y as f32 - self.m) / self.s);
+        (PAD..panel_w() - PAD).contains(&x) && (PAD..PAD + SEARCH_H).contains(&y)
+    }
+
+    /// A press on the search capsule, or the pointer dragged from there:
+    /// the caret goes under it, the selection follows.
+    pub fn place_caret(&mut self, gfx: &Gfx, x: i32, extend: bool) -> Result<()> {
+        let x = (x as f32 - self.m) / self.s - SEARCH_X;
+        self.in_grid = false;
+        self.search.dragging = true;
+        self.search.place(gfx, &self.search_format, SEARCH_H, x, extend)?;
+        self.draw_base(gfx)
+    }
+
+    /// A panel point (DIPs) in window pixels.
+    #[cfg(debug_assertions)]
+    pub fn window_point(&self, (x, y): (f32, f32)) -> (i32, i32) {
+        ((x * self.s + self.m) as i32, (y * self.s + self.m) as i32)
+    }
+
+    pub fn selecting(&self) -> bool {
+        self.search.dragging
+    }
+
+    /// The pointer let go of the search. True if it held it.
+    pub fn end_selecting(&mut self) -> bool {
+        std::mem::take(&mut self.search.dragging)
     }
 
     fn searched(&mut self, gfx: &Gfx) -> Result<()> {
         // The files found still matching stay until the search's own come.
-        let query = self.query.clone();
+        self.in_grid = false;
+        let query = self.query().to_owned();
         self.files.retain(|f| !query.trim().is_empty() && rank(&f.name, &query).is_some());
         self.arranged();
         self.scroll = 0.0;
         self.selected = None;
-        let first = if self.query.is_empty() {
+        let first = if query.is_empty() {
             None
         } else if !self.shown.is_empty() {
             Some(Hit::App(0))
@@ -1042,33 +1077,41 @@ impl StartPanel {
         self.select(Some(hit))
     }
 
-    pub fn on_key(&mut self, gfx: &Gfx, vk: VIRTUAL_KEY) -> Result<Action> {
+    pub fn on_key(&mut self, gfx: &Gfx, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> Result<Action> {
         let n = self.shown.len();
+        if edits(vk, ctrl || shift, !self.query().is_empty(), self.in_grid) {
+            match self.search.key(self.hwnd, vk.0, ctrl, shift) {
+                Edit::Ignored => {}
+                Edit::Moved => {
+                    self.in_grid = false;
+                    self.draw_base(gfx)?;
+                }
+                Edit::Text => self.searched(gfx)?,
+            }
+            return Ok(Action::None);
+        }
+        self.in_grid = !matches!(vk, VK_ESCAPE | VK_RETURN);
         match vk {
-            VK_ESCAPE if !self.query.is_empty() => {
-                self.query.clear();
+            VK_ESCAPE if !self.query().is_empty() => {
+                self.search.clear();
                 self.searched(gfx)?;
             }
             VK_ESCAPE => return Ok(Action::Close),
-            VK_BACK => {
-                if self.query.pop().is_some() {
-                    self.searched(gfx)?;
-                }
-            }
             VK_RETURN => {
                 return Ok(match self.selected {
                     Some(Hit::App(k)) => Action::Launch(self.shown[k].clone()),
                     Some(Hit::File(i)) => Action::Open(self.files[i].clone()),
                     Some(Hit::Settings) => Action::Settings,
                     Some(Hit::Power) => Action::Power(self.power_anchor()),
-                    None if !self.query.is_empty() && n > 0 => {
+                    None if !self.query().is_empty() && n > 0 => {
                         Action::Launch(self.shown[0].clone())
                     }
                     None => Action::None,
                 });
             }
+            VK_TAB if shift => self.step(gfx, -1)?,
             VK_LEFT => self.step(gfx, -1)?,
-            VK_RIGHT => self.step(gfx, 1)?,
+            VK_RIGHT | VK_TAB => self.step(gfx, 1)?,
             VK_UP => self.step(gfx, -(COLS as isize))?,
             VK_DOWN => self.step(gfx, COLS as isize)?,
             VK_PRIOR => self.step(gfx, -((COLS * 4) as isize))?,
@@ -1085,7 +1128,7 @@ impl StartPanel {
     }
 
     /// The search capsule, a note over an empty list, the bottom row.
-    fn draw_base(&self, gfx: &Gfx) -> Result<()> {
+    fn draw_base(&mut self, gfx: &Gfx) -> Result<()> {
         let (w, s) = (panel_w(), self.s);
         let text = self.text;
         let soft = text.with_alpha(0.6);
@@ -1095,9 +1138,12 @@ impl StartPanel {
         let settings_glyph = glyph('\u{E713}')?;
         let power_glyph = glyph('\u{E7E8}')?;
         let settings_label = gfx.layout(t("settings"), &self.label_format, BUTTON_H)?;
-        let typed = (!self.query.is_empty())
-            .then(|| gfx.layout(&self.query, &self.search_format, SEARCH_H))
-            .transpose()?;
+        let field = (SEARCH_X, PAD, w - PAD - 16.0 - SEARCH_X, SEARCH_H);
+        let typed = if self.query().is_empty() {
+            None
+        } else {
+            Some(self.search.line(gfx, &self.search_format, field.2, SEARCH_H)?)
+        };
         let placeholder = gfx.layout(t("search"), &self.search_format, SEARCH_H)?;
         let note = if self.apps.is_empty() && self.pinned.is_empty() {
             Some(t("loading"))
@@ -1118,14 +1164,10 @@ impl StartPanel {
                 Color::rgba(255, 255, 255, 22),
             )?;
             gfx::draw_text(ctx, &search_glyph, PAD + 12.0, PAD + (SEARCH_H - BUTTON_H) / 2.0, soft)?;
-            let text_x = PAD + 40.0;
+            let text_x = SEARCH_X;
             match &typed {
-                Some(block) => {
-                    gfx::draw_text(ctx, block, text_x, PAD, text)?;
-                    // A caret after the text, still (no blinking redraws).
-                    let x = text_x + block.width + 1.5;
-                    gfx::fill_rounded(ctx, gfx::rect(x, PAD + 9.0, 1.5, SEARCH_H - 18.0), 0.75, text)?;
-                }
+                // The caret is still: no blinking redraws.
+                Some(line) => line.draw(ctx, field, SEARCH_H - 16.0, text)?,
                 None => {
                     gfx::fill_rounded(
                         ctx,
@@ -1289,6 +1331,17 @@ impl StartPanel {
     }
 }
 
+/// Whether a key goes to the search rather than moves among the apps or
+/// acts on one. Left and Right follow the text until Up, Down or Tab goes
+/// to the apps; with Ctrl or Shift they are always the text's.
+fn edits(vk: VIRTUAL_KEY, modified: bool, typed: bool, in_grid: bool) -> bool {
+    match vk {
+        VK_LEFT | VK_RIGHT => typed && (modified || !in_grid),
+        VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_TAB | VK_RETURN | VK_ESCAPE => false,
+        _ => true,
+    }
+}
+
 /// The section titles: pinned, recent, all apps.
 fn titles(lang: Lang) -> [&'static str; 3] {
     [lang.t("pinned"), lang.t("recent_apps"), lang.t("all_apps")]
@@ -1387,6 +1440,24 @@ mod tests {
         assert_eq!(rank("Notepad++", "pad"), Some(2));
         assert_eq!(rank("Steam", "opera"), None);
         assert_eq!(rank("Steam", "  "), Some(0));
+    }
+
+    #[test]
+    fn arrows_edit_the_search_until_they_go_to_the_apps() {
+        for key in [VK_LEFT, VK_RIGHT] {
+            assert!(edits(key, false, true, false));
+            assert!(!edits(key, false, true, true));
+            // Selecting text or jumping a word, wherever the arrows were.
+            assert!(edits(key, true, true, true));
+            // Nothing typed: straight to the apps.
+            assert!(!edits(key, false, false, false));
+        }
+        for key in [VK_HOME, VK_END, VK_BACK, VK_DELETE, VK_A] {
+            assert!(edits(key, true, true, true));
+        }
+        for key in [VK_UP, VK_DOWN, VK_TAB, VK_RETURN, VK_ESCAPE] {
+            assert!(!edits(key, false, true, false));
+        }
     }
 
     #[test]

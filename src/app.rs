@@ -8572,13 +8572,20 @@ impl App {
     }
 
     fn handle_start(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Outcome> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+        };
         let (x, y) = (x_lparam(lp), y_lparam(lp));
         let done = Some(Outcome::Done(LRESULT(0)));
         match msg {
             WM_MOUSEACTIVATE => return Some(Outcome::Done(LRESULT(MA_ACTIVATE as isize))),
             WM_MOUSEMOVE => {
                 if let Some(p) = self.start.as_mut() {
-                    let _ = p.on_mouse_move(x, y);
+                    let _ = if p.selecting() {
+                        p.place_caret(&self.gfx, x, true)
+                    } else {
+                        p.on_mouse_move(x, y)
+                    };
                 }
             }
             WM_MOUSELEAVE => {
@@ -8656,23 +8663,29 @@ impl App {
             WM_LBUTTONDOWN if self.start_click_eaten => {}
             WM_LBUTTONUP if std::mem::take(&mut self.start_click_eaten) => {}
             WM_LBUTTONDOWN => {
-                if let Some(p) = self.start.as_mut()
-                    && p.on_bar(x, y)
-                {
-                    let _ = p.take_bar(y);
+                if let Some(p) = self.start.as_mut() {
+                    if p.on_bar(x, y) {
+                        let _ = p.take_bar(y);
+                    } else if p.on_field(x, y) {
+                        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                        let _ = p.place_caret(&self.gfx, x, shift);
+                    } else {
+                        return done;
+                    }
                     unsafe {
-                        windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(p.hwnd);
+                        SetCapture(p.hwnd);
                     }
                 }
             }
             WM_LBUTTONUP => {
-                // The scroll bar let go: no click.
+                // The scroll bar or the search let go: no click.
                 if let Some(p) = self.start.as_mut()
-                    && p.holding_bar()
+                    && (p.holding_bar() || p.selecting())
                 {
+                    p.end_selecting();
                     let _ = p.release_bar(&self.gfx);
                     unsafe {
-                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                        let _ = ReleaseCapture();
                     }
                     return done;
                 }
@@ -8683,20 +8696,22 @@ impl App {
             }
             WM_CAPTURECHANGED => {
                 if let Some(p) = self.start.as_mut() {
+                    p.end_selecting();
                     let _ = p.release_bar(&self.gfx);
                 }
             }
             WM_CHAR => {
-                if let Some(p) = self.start.as_mut()
-                    && let Some(c) = char::from_u32(wp.0 as u32)
-                {
-                    let _ = p.on_char(&self.gfx, c);
+                if let Some(p) = self.start.as_mut() {
+                    let _ = p.on_char(&self.gfx, wp.0 as u16);
                 }
                 self.search_start_files();
             }
             WM_KEYDOWN => {
-                let vk = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(wp.0 as u16);
-                let action = self.start.as_mut().map(|p| p.on_key(&self.gfx, vk));
+                let vk = VIRTUAL_KEY(wp.0 as u16);
+                let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+                // AltGr is Ctrl and Alt: it types characters.
+                let ctrl = down(VK_CONTROL) && !down(VK_MENU);
+                let action = self.start.as_mut().map(|p| p.on_key(&self.gfx, vk, ctrl, down(VK_SHIFT)));
                 if let Some(Ok(a)) = action {
                     self.start_action(a);
                 }

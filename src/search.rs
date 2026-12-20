@@ -1,6 +1,7 @@
 //! Taskless Search. A single composited window on the pointer's monitor.
 //! Apps, their icons and the asynchronous file index are shared with Start.
 mod calc;
+pub(crate) mod field;
 mod input;
 mod model;
 mod render;

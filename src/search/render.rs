@@ -1,3 +1,4 @@
+use super::field::{caret, index_at, scrolled};
 use super::*;
 use crate::{
     gfx::{TextBlock, fill_rounded, rect},
@@ -47,53 +48,11 @@ impl Fonts {
     }
 }
 
-// DirectWrite measures clusters in UTF-16. The editor uses UTF-8 bytes.
-fn caret(block: &TextBlock, text: &str, pos: usize) -> Result<f32> {
-    if text.is_empty() {
-        return Ok(0.);
-    }
-    let mut x = 0.;
-    let mut y = 0.;
-    let mut metrics = DWRITE_HIT_TEST_METRICS::default();
-    let unit = text[..pos].encode_utf16().count() as u32;
-    unsafe {
-        block
-            .layout
-            .HitTestTextPosition(unit, false, &mut x, &mut y, &mut metrics)?;
-    }
-    Ok(x)
-}
-
 impl Panel {
     pub(super) fn place_cursor(&mut self, gfx: &Gfx, x: f32, extend: bool) -> Result<()> {
         let text = self.input.text();
         let block = gfx.layout(text, &self.fonts.input, FIELD)?;
-        let mut trailing = BOOL::default();
-        let mut inside = BOOL::default();
-        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            block.layout.HitTestPoint(
-                x - TEXT_X + self.scroll_x,
-                FIELD / 2.,
-                &mut trailing,
-                &mut inside,
-                &mut metrics,
-            )?;
-        }
-        let units = metrics.textPosition
-            + if trailing.as_bool() {
-                metrics.length
-            } else {
-                0
-            };
-        let mut u = 0;
-        let pos = text
-            .char_indices()
-            .find(|(_, c)| {
-                u += c.len_utf16() as u32;
-                u > units
-            })
-            .map_or(text.len(), |(i, _)| i);
+        let pos = index_at(&block, text, x - TEXT_X + self.scroll_x, FIELD)?;
         self.input.set_cursor(pos, extend);
         self.draw(gfx)
     }
@@ -106,11 +65,7 @@ impl Panel {
         let block = gfx.layout(typed, &fonts.input, FIELD)?;
         let caret_x = caret(&block, typed, self.input.cursor())?;
         let available = w - TEXT_X - 55.;
-        self.scroll_x = self
-            .scroll_x
-            .min(caret_x)
-            .max(caret_x - available)
-            .min((block.width - available).max(0.));
+        self.scroll_x = scrolled(self.scroll_x, caret_x, block.width, available);
         let origin = TEXT_X - self.scroll_x;
         let sel = self.input.selection();
         let s = self.s;
