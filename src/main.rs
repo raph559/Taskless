@@ -15,6 +15,7 @@ mod fly;
 mod format;
 mod ghost;
 mod gfx;
+mod hardware;
 mod hdr;
 mod icon;
 mod menu;
