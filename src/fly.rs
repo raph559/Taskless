@@ -34,7 +34,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::*;
-use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows::Win32::Foundation::*;
@@ -142,6 +141,7 @@ struct Source {
     thumb: isize,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    hdr_white: Option<f32>,
 }
 
 impl Drop for Source {
@@ -535,21 +535,15 @@ impl Flights {
     /// screen, and starts capturing that window.
     fn capture(&self, gfx: &Gfx, window: HWND, size: SIZE, id: usize) -> Result<Source> {
         let instance = unsafe { GetModuleHandleW(None)? };
-        let (vx, vy, vw) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            )
-        };
+        let plan = crate::snapshot::capture_plan(window, size);
         let helper = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 SOURCE_CLASS,
                 w!("Taskless flight source"),
                 WS_POPUP,
-                vx + vw + 64,
-                vy,
+                plan.origin.x,
+                plan.origin.y,
                 size.cx,
                 size.cy,
                 None,
@@ -579,7 +573,7 @@ impl Flights {
             // On the UI thread's dispatcher: frames arrive there.
             let pool = Direct3D11CaptureFramePool::Create(
                 &gfx.rt,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                plan.pixel_format(),
                 1,
                 item.Size()?,
             )?;
@@ -609,6 +603,7 @@ impl Flights {
                 thumb,
                 pool,
                 session,
+                hdr_white: plan.hdr_white,
             }),
             Err(e) => {
                 unsafe {
@@ -627,15 +622,15 @@ impl Flights {
         if !matches!(self.list[i].stage, Stage::Capturing) {
             return None;
         }
-        let frame = match self.list[i].source.as_ref().map(|s| s.pool.TryGetNextFrame()) {
-            Some(Ok(f)) => f,
+        let (frame, hdr_white) = match self.list[i].source.as_ref().map(|s| (s.pool.TryGetNextFrame(), s.hdr_white)) {
+            Some((Ok(f), white)) => (f, white),
             _ => return None,
         };
         let (notify, message) = (self.notify, self.message);
         let flight = &mut self.list[i];
         let captured = flight.started.elapsed();
         let built = Instant::now();
-        let result = fly(gfx, flight, &frame, notify, message);
+        let result = fly(gfx, flight, &frame, hdr_white, notify, message);
         let _ = frame.Close();
         flight.source = None;
         match result {
@@ -1151,6 +1146,7 @@ fn fly(
     gfx: &Gfx,
     flight: &mut Flight,
     frame: &Direct3D11CaptureFrame,
+    hdr_white: Option<f32>,
     notify: HWND,
     message: u32,
 ) -> Result<()> {
@@ -1163,7 +1159,22 @@ fn fly(
             .cast::<IDirect3DDxgiInterfaceAccess>()?
             .GetInterface()?
     };
+    let zoomed = unsafe { IsZoomed(flight.window) }.as_bool();
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(flight.window) }.max(96) as f32;
+    let rim = if zoomed { 0.0 } else { 1.0 };
+    let radius = if zoomed { 0.0 } else { 8.0 * dpi / 96.0 };
     gfx.draw(&surface, 1.0, |ctx| unsafe {
+        if hdr_white.is_some() {
+            return crate::snapshot::draw_captured(
+                ctx,
+                &captured,
+                flight.size,
+                hdr_white,
+                rim,
+                radius,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            );
+        }
         let bitmap = ctx.CreateBitmapFromDxgiSurface(
             &captured,
             Some(&D2D1_BITMAP_PROPERTIES1 {
