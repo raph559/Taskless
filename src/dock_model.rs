@@ -718,6 +718,28 @@ mod tests {
     }
 
     #[test]
+    fn an_app_pinned_by_its_launcher_shows_once() {
+        let pinned = [app("Chat", r"c:\u\chat\chat.exe")];
+        let exe = r"c:\u\chat\app-1.0.9275\chat.exe";
+        let recent = [RecentApp {
+            key: format!("path:{exe}"),
+            name: "Chat".into(),
+            launch: exe.into(),
+            icon: exe.into(),
+        }];
+        let apps = |windows: &[TrackedWindow]| -> Vec<(Kind, usize)> {
+            build(&pinned, windows, None, &recent, &options(), &mut describe)
+                .into_iter()
+                .filter(|i| matches!(i.kind, Kind::Pinned | Kind::Running | Kind::Recent))
+                .map(|i| (i.kind, i.windows.len()))
+                .collect()
+        };
+        assert_eq!(apps(&[window(1, exe, 1)]), [(Kind::Pinned, 1)]);
+        // Closed, it is not a recent app either.
+        assert_eq!(apps(&[]), [(Kind::Pinned, 0)]);
+    }
+
+    #[test]
     fn the_start_button_stands_apart() {
         let pinned = [app("Chrome", "c:\\chrome.exe")];
         let items = build(&pinned, &[], None, &[], &options(), &mut describe);

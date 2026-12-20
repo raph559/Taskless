@@ -9491,18 +9491,22 @@ pub fn diagnose() {
         config.dock.pinned.clone()
     };
     crate::log!("--- pinned ({} entries)", source.len());
+    let mut pins = Vec::new();
     for e in &source {
-        crate::log!("pin {e:?} -> {:?}", apps::resolve_entry(e));
+        let pin = apps::resolve_entry(e);
+        crate::log!("pin {e:?} -> {pin:?}");
+        pins.extend(pin);
     }
     let tracker = Tracker::new();
     crate::log!("--- windows ({})", tracker.windows.len());
     for w in &tracker.windows {
         crate::log!(
-            "win {:?} class={:?} {:?} -> {:?}",
+            "win {:?} class={:?} {:?} -> {:?}, pin {:?}",
             w.hwnd.0,
             class_name(w.hwnd),
             w.identity,
-            apps::describe(&w.identity).name
+            apps::describe(&w.identity).name,
+            pins.iter().find(|p| p.identity.same_app(&w.identity)).map(|p| &p.name)
         );
     }
     let fg = unsafe { GetForegroundWindow() };

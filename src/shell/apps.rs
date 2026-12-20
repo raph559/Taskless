@@ -32,8 +32,8 @@ impl Identity {
         }
     }
 
-    /// True when both describe the same app: same AppUserModelID, or same
-    /// program when at least one side has no explicit ID.
+    /// True when both describe the same app: the same AppUserModelID, the
+    /// same program, or a program and its launcher.
     pub fn same_app(&self, other: &Identity) -> bool {
         if let (Some(a), Some(b)) = (&self.aumid, &other.aumid)
             && a.eq_ignore_ascii_case(b)
@@ -41,21 +41,21 @@ impl Identity {
             return true;
         }
         match (&self.exe, &other.exe) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b) || launches(a, b) || launches(b, a),
             _ => false,
         }
     }
 }
 
-/// Match identical paths or the same executable in sibling version
-/// directories. After an update this keeps the running app and its recent
+/// Match identical paths, a program and its launcher, or the same
+/// executable in sibling version directories. After an update this keeps the running app and its recent
 /// entry together. Distinct installation folders can still contain unrelated
 /// programs with the same executable name, such as `game.exe`.
 pub fn same_program(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    if a.eq_ignore_ascii_case(b) {
+    if a.eq_ignore_ascii_case(b) || launches(a, b) || launches(b, a) {
         return true;
     }
     let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
@@ -81,6 +81,76 @@ fn is_version_folder(dir: &std::path::Path) -> bool {
                 .windows(3)
                 .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
         })
+}
+
+/// Whether `launcher` is the program an updater keeps above its version
+/// folders: `Chat\Chat.exe` starts `Chat\app-1.0.9275\Chat.exe`. A
+/// shortcut names the first, its windows belong to the second.
+fn launches(launcher: &str, program: &str) -> bool {
+    let (l, p) = (std::path::Path::new(launcher), std::path::Path::new(program));
+    let (Some(home), Some(folder)) = (l.parent(), p.parent()) else {
+        return false;
+    };
+    let same = |a: Option<&std::ffi::OsStr>, b: Option<&std::ffi::OsStr>| {
+        a.zip(b).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    };
+    same(l.file_name(), p.file_name())
+        && same(Some(home.as_os_str()), folder.parent().map(|f| f.as_os_str()))
+        && is_version_folder(folder)
+}
+
+/// The program a shortcut to `target` starts. Squirrel's shortcuts start
+/// its updater and name the app in `--processStart`.
+fn started_program(target: &str, args: &str) -> String {
+    let named = args.split_once("--processStart").and_then(|(_, rest)| {
+        // Not "--processStartAndWait".
+        let rest = rest.strip_prefix(['=', ' '])?.trim_start();
+        match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next(),
+            None => rest.split_whitespace().next(),
+        }
+    });
+    named
+        .filter(|n| n.to_lowercase().ends_with(".exe") && !n.contains(['\\', '/', ':']))
+        .and_then(|n| Some(std::path::Path::new(target).parent()?.join(n)))
+        .map_or_else(|| target.to_string(), |p| p.to_string_lossy().into_owned())
+}
+
+/// For a program in a version folder that an updater manages: its latest
+/// version of the same series, and the launcher naming them all. Updates
+/// delete the folder of the version that was pinned. None for versions
+/// installed side by side, which are separate apps.
+fn updated_program(path: &str) -> Option<(String, String)> {
+    let program = std::path::Path::new(path);
+    let (file, folder) = (program.file_name()?, program.parent()?);
+    let home = folder.parent()?;
+    if !is_version_folder(folder) || !home.join("Update.exe").is_file() {
+        return None;
+    }
+    // "app-1.0.9275": its series and its numbers.
+    let parts = |name: &str| {
+        let at = name.find(|c: char| c.is_ascii_digit()).unwrap_or(name.len());
+        let numbers: Vec<u64> = name[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        (name[..at].to_lowercase(), numbers)
+    };
+    let series = parts(&folder.file_name()?.to_string_lossy()).0;
+    let latest = std::fs::read_dir(home)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|dir| is_version_folder(dir) && dir.join(file).is_file())
+        .filter_map(|dir| {
+            let (prefix, numbers) = parts(&dir.file_name()?.to_string_lossy());
+            (prefix == series).then_some((numbers, dir))
+        })
+        .max()?
+        .1;
+    Some((
+        latest.join(file).to_string_lossy().into_owned(),
+        home.join(file).to_string_lossy().into_owned(),
+    ))
 }
 
 /// Everything the dock needs to show and start an app.
@@ -149,7 +219,13 @@ pub fn resolve_entry(entry: &str) -> Option<AppInfo> {
             icon: entry.to_string(),
         });
     }
-    let path = expand_env(entry);
+    let mut path = expand_env(entry);
+    let mut exe = path.clone();
+    if lower.ends_with(".exe")
+        && let Some((latest, launcher)) = updated_program(&path)
+    {
+        (path, exe) = (latest, launcher);
+    }
     if !std::path::Path::new(&path).exists() {
         return None;
     }
@@ -170,7 +246,7 @@ pub fn resolve_entry(entry: &str) -> Option<AppInfo> {
     Some(AppInfo {
         identity: Identity {
             aumid: None,
-            exe: Some(path.clone()),
+            exe: Some(exe),
         },
         name,
         launch: path.clone(),
@@ -387,6 +463,12 @@ fn read_shortcut(path: &str) -> Option<(Option<String>, Option<String>)> {
                 String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)])
             })
             .filter(|s| !s.is_empty());
+        let mut args = [0u16; 1024];
+        let args = match link.GetArguments(&mut args) {
+            Ok(()) => String::from_utf16_lossy(&args[..args.iter().position(|&c| c == 0).unwrap_or(0)]),
+            Err(_) => String::new(),
+        };
+        let exe = exe.map(|e| started_program(&e, &args));
         let aumid = link
             .cast::<IPropertyStore>()
             .ok()
@@ -1182,6 +1264,69 @@ mod tests {
         );
         assert!(chrome_pin.same_app(&chrome_win));
         assert!(!chrome_pin.same_app(&discord_win));
+    }
+
+    #[test]
+    fn a_launcher_is_the_program_it_keeps_in_version_folders() {
+        let launcher = id(Some("com.squirrel.Chat.Chat"), Some(r"C:\U\Chat\Chat.exe"));
+        let window = id(None, Some(r"C:\U\Chat\app-1.0.9275\chat.exe"));
+        assert!(launcher.same_app(&window));
+        assert!(window.same_app(&launcher));
+        assert!(same_program(r"C:\U\Chat\Chat.exe", r"C:\U\Chat\app-1.0.9275\Chat.exe"));
+        // Another program of that folder, a folder that is not a version,
+        // one further down, and two versions installed side by side.
+        for (a, b) in [
+            (r"C:\U\Chat\Chat.exe", r"C:\U\Chat\app-1.0.9275\Helper.exe"),
+            (r"C:\U\Chat\Chat.exe", r"C:\U\Chat\bin\Chat.exe"),
+            (r"C:\U\Chat\Chat.exe", r"C:\U\Chat\app-1.0.9275\bin\Chat.exe"),
+            (r"C:\P\Paint 4.2\paint.exe", r"C:\P\Paint 5.2\paint.exe"),
+        ] {
+            assert!(!id(None, Some(a)).same_app(&id(None, Some(b))), "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn a_shortcut_to_an_updater_names_the_program_it_starts() {
+        let update = r"C:\U\Chat\Update.exe";
+        assert_eq!(started_program(update, "--processStart Chat.exe"), r"C:\U\Chat\Chat.exe");
+        assert_eq!(
+            started_program(update, r#"--processStart "My Chat.exe" --process-start-args "-x""#),
+            r"C:\U\Chat\My Chat.exe"
+        );
+        assert_eq!(started_program(update, "--processStart=Chat.exe"), r"C:\U\Chat\Chat.exe");
+        // No program named, or a path instead of a name: left alone.
+        for args in ["", "--uninstall", "--processStart", r"--processStart ..\x.exe"] {
+            assert_eq!(started_program(update, args), update);
+        }
+    }
+
+    #[test]
+    fn a_pinned_version_follows_its_updates() {
+        let root = std::env::temp_dir().join(format!("taskless-pin-{}", std::process::id()));
+        let exe = |folder: &str| root.join(folder).join("Chat.exe");
+        let add = |folder: &str| {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(exe(folder), "").unwrap();
+        };
+        let text = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        add("app-1.0.99");
+        add("app-1.0.100");
+        add("other-2.0.1");
+        // Without an updater these are separate installs.
+        assert_eq!(updated_program(&text(exe("app-1.0.99"))), None);
+        std::fs::write(root.join("Update.exe"), "").unwrap();
+        let newest = Some((text(exe("app-1.0.100")), text(root.join("Chat.exe"))));
+        assert_eq!(updated_program(&text(exe("app-1.0.99"))), newest);
+        assert_eq!(updated_program(&text(exe("app-1.0.100"))), newest);
+        // Its folder removed by the update.
+        assert_eq!(updated_program(&text(exe("app-1.0.2"))), newest);
+        let pin = resolve_entry(&text(exe("app-1.0.2"))).unwrap();
+        assert_eq!(pin.launch, text(exe("app-1.0.100")));
+        assert!(pin.identity.same_app(&id(None, Some(&text(exe("app-1.0.100"))))));
+        // Nothing left to start.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(updated_program(&text(exe("app-1.0.2"))), None);
+        assert!(resolve_entry(&text(exe("app-1.0.2"))).is_none());
     }
 
     #[test]
