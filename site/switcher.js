@@ -137,6 +137,7 @@ function renderSwitcher(host, t) {
     } else {
       status.textContent = style === "windows" ? title
         : style === "icons" && index === 0 ? t("Click the folder again", "Recliquez sur le dossier")
+        : style === "stage" ? t("Move pointer past edges or use arrows", "Déplacez le pointeur sur les bords ou utilisez les flèches")
         : t("Switch windows", "Changer de fenêtre");
     }
     status.setAttribute("aria-label", title);
@@ -151,8 +152,18 @@ function renderSwitcher(host, t) {
     }
   }
 
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  let tour, autoTimer, autoDir = 0, autoDelay = 480;
+  function stopAutoTurn() {
+    clearTimeout(autoTimer);
+    autoTimer = undefined;
+    autoDir = 0;
+    delete scene.dataset.edge;
+  }
+
   function layout(next) {
     if (style === next) return;
+    stopAutoTurn();
     style = root.dataset.mode = next;
     buttons.forEach((button, i) => {
       button.setAttribute("aria-pressed", button.dataset.style === style);
@@ -185,9 +196,25 @@ function renderSwitcher(host, t) {
 
   // Only the compact dock preview plays a short automatic demonstration.
   // The full-size gallery keeps the window the visitor chose in front.
-  const motion = matchMedia("(prefers-reduced-motion: reduce)");
-  let tour;
-  function stop() { clearTimeout(tour); }
+  function scheduleAutoTurn(dir, delay) {
+    autoDelay = delay;
+    if (autoDir === dir && autoTimer) return;
+    clearTimeout(autoTimer);
+    autoDir = dir;
+    scene.dataset.edge = dir < 0 ? "left" : "right";
+    const run = () => {
+      if (style !== "stage" || motion.matches || !autoDir || !host.isConnected) return stopAutoTurn();
+      const next = selected + autoDir;
+      if (next < 0 || next >= windows.length) return stopAutoTurn();
+      select(next);
+      autoTimer = setTimeout(run, autoDelay);
+    };
+    autoTimer = setTimeout(run, Math.min(delay, 260));
+  }
+  function stop() {
+    clearTimeout(tour);
+    stopAutoTurn();
+  }
   if (!gallery && !motion.matches && !root.matches(":hover")) {
     tour = setTimeout(() => {
       step(1);
@@ -197,8 +224,39 @@ function renderSwitcher(host, t) {
   const controller = new AbortController();
   const { signal } = controller;
   motion.addEventListener("change", stop, { signal });
-  for (const event of ["pointerenter", "pointerdown", "focusin", "click"]) {
+  for (const event of ["pointerdown", "focusin", "click"]) {
     root.addEventListener(event, stop, { signal });
+  }
+  root.addEventListener("pointerenter", () => clearTimeout(tour), { signal });
+  scene.addEventListener("pointermove", event => {
+    if (style !== "stage" || event.pointerType !== "mouse" || motion.matches) return;
+    clearTimeout(tour);
+    const rect = scene.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const u = (event.clientX - rect.left) / rect.width;
+    if (u < 0.28) {
+      const intensity = Math.min(1, (0.28 - u) / 0.28);
+      scheduleAutoTurn(-1, Math.round(480 - intensity * 270));
+    } else if (u > 0.72) {
+      const intensity = Math.min(1, (u - 0.72) / 0.28);
+      scheduleAutoTurn(1, Math.round(480 - intensity * 270));
+    } else {
+      stopAutoTurn();
+    }
+  }, { signal });
+  scene.addEventListener("pointerleave", stopAutoTurn, { signal });
+  if (!gallery) {
+    let wheelLock = 0;
+    scene.addEventListener("wheel", event => {
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (Math.abs(delta) < 6) return;
+      event.preventDefault();
+      stop();
+      const now = performance.now();
+      if (now - wheelLock < 160) return;
+      wheelLock = now;
+      step(delta > 0 ? 1 : -1);
+    }, { passive: false, signal });
   }
   // Each instance listens on its own surface. The two previews can be
   // mounted at the same time, with the dock panel focused on opening.

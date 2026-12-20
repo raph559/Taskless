@@ -69,6 +69,22 @@
   background: linear-gradient(#07122661, #0b1329a6), url("coast.jpg") center 76% / cover;
   filter: blur(5px);
 }
+.tsw-scene::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms;
+}
+.tsw-scene[data-edge="left"]::after {
+  opacity: 1;
+  background: linear-gradient(90deg, #9ed5ff2e, transparent 28%);
+}
+.tsw-scene[data-edge="right"]::after {
+  opacity: 1;
+  background: linear-gradient(-90deg, #9ed5ff2e, transparent 28%);
+}
 .tsw-tray {
   width: 96%;
   background: #0a162cd1;

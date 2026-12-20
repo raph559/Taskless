@@ -1,0 +1,319 @@
+.tcl-demo {
+  container-type: inline-size;
+  color: #f5f8fc;
+  color-scheme: dark;
+  font: 13px/1.35 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  display: grid;
+  gap: 10px;
+  --tcl-muted: #b6c7de;
+  --tcl-dim: #9eb0c9;
+  --tcl-card: #ffffff0e;
+  --tcl-border: #ffffff1f;
+  --tcl-divider: #ffffff1f;
+  --tcl-accent: #1c6fd8;
+}
+
+:where(.tcl-demo button) {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+  background: none;
+}
+
+.tcl-demo button:focus-visible {
+  outline: 2px solid #9ed5ff;
+  outline-offset: 2px;
+}
+
+.tcl-hero {
+  display: grid;
+  gap: 2px;
+  padding: 2px 2px 4px;
+}
+
+.tcl-time-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tcl-time {
+  font-size: 30px;
+  font-weight: 650;
+  line-height: 1.05;
+  letter-spacing: -.03em;
+}
+
+.tcl-tz {
+  font-size: 11px;
+  color: var(--tcl-dim);
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tcl-date {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--tcl-muted);
+}
+
+.tcl-card {
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--tcl-card);
+  border: 1px solid var(--tcl-border);
+}
+
+.tcl-cal-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.tcl-month {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -.01em;
+  margin-right: auto;
+}
+
+.tcl-today-btn {
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 99px;
+  background: #ffffff18;
+  border: 1px solid #ffffff24;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #e6f0fc;
+  transition: background 140ms, opacity 140ms;
+}
+
+.tcl-today-btn:hover {
+  background: #ffffff2a;
+}
+
+.tcl-today-btn[data-current="true"] {
+  opacity: .72;
+}
+
+.tcl-nav {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #ffffff14;
+  transition: background 140ms;
+}
+
+.tcl-nav:hover {
+  background: #ffffff28;
+}
+
+.tcl-nav svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.tcl-weekdays,
+.tcl-week-row {
+  display: grid;
+  grid-template-columns: 22px repeat(7, minmax(0, 1fr));
+  align-items: center;
+  gap: 2px;
+}
+
+.tcl-weekdays {
+  margin-bottom: 4px;
+  text-align: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--tcl-dim);
+}
+
+.tcl-wk-head {
+  font-size: 10px;
+  color: var(--tcl-dim);
+  opacity: .85;
+}
+
+.tcl-grid {
+  display: grid;
+  gap: 2px;
+}
+
+.tcl-wk {
+  font-size: 10px;
+  color: var(--tcl-dim);
+  text-align: center;
+  border-right: 1px solid #ffffff14;
+  padding-right: 3px;
+  line-height: 28px;
+  user-select: none;
+}
+
+.tcl-day {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 28px;
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: 500;
+  color: #f3f7fd;
+  transition: background 120ms;
+}
+
+.tcl-day:hover {
+  background: #ffffff1e;
+}
+
+.tcl-day.is-outside {
+  color: #8ea2bd;
+}
+
+.tcl-day.is-selected {
+  box-shadow: inset 0 0 0 1.5px #9ed5ff;
+  background: #ffffff1a;
+}
+
+.tcl-day.is-today {
+  background: var(--tcl-accent);
+  color: #ffffff;
+  font-weight: 700;
+  box-shadow: 0 1px 4px #00183a66;
+}
+
+.tcl-day.is-today:hover {
+  filter: brightness(1.08);
+}
+
+.tcl-selection {
+  margin: 7px 2px 0;
+  font-size: 11px;
+  color: var(--tcl-muted);
+  text-align: center;
+}
+
+.tcl-world {
+  display: grid;
+  gap: 0;
+  padding: 6px 10px;
+}
+
+.tcl-world-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tcl-dim);
+  margin-bottom: 4px;
+}
+
+.tcl-world-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 0;
+}
+
+.tcl-world-row + .tcl-world-row {
+  border-top: 1px solid #ffffff12;
+}
+
+.tcl-world-city {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.tcl-world-city strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tcl-world-city small {
+  font-size: 11px;
+  color: var(--tcl-dim);
+}
+
+.tcl-world-time {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -.01em;
+  flex: none;
+}
+
+.tcl-footer {
+  display: grid;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--tcl-divider);
+}
+
+.tcl-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.tcl-action {
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: #ffffff14;
+  border: 1px solid #ffffff20;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background 140ms;
+}
+
+.tcl-action:hover {
+  background: #ffffff24;
+}
+
+.tcl-feedback {
+  margin: 0;
+  font-size: 11.5px;
+  color: #a9d6ff;
+  text-align: center;
+}
+
+@media (pointer: coarse) {
+  .tcl-nav { width: 38px; height: 38px }
+  .tcl-today-btn { min-height: 36px; padding-inline: 11px }
+  .tcl-day { height: 34px }
+  .tcl-action { min-height: 44px }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tcl-demo * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .tcl-card, .tcl-today-btn, .tcl-action {
+    border: 1px solid CanvasText;
+  }
+  .tcl-day.is-today {
+    background: Highlight;
+    color: HighlightText;
+  }
+}
