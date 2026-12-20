@@ -86,8 +86,12 @@ const DAY_ROWS: usize = 6;
 const DAY_COLS: usize = 7;
 const DAY_ROW_H: f32 = 30.0;
 const DAY_CIRCLE: f32 = 28.0;
-/// A month's or a year's pill in the zoomed-out views.
-const PICK_H: f32 = 36.0;
+/// A month's or a year's pill in the zoomed-out views, and the room
+/// around its name.
+const PICK_H: f32 = 30.0;
+const PICK_PAD: f32 = 14.0;
+/// The month shown in the zoomed-out view, when it is not the one picked.
+const TODAY_TEXT: Color = Color::rgba(96, 165, 250, 255);
 
 const WC_PAD_X: f32 = 12.0;
 const WC_PAD_TOP: f32 = 9.0;
@@ -1055,14 +1059,29 @@ fn page_area(l: &Layout) -> Rect {
     )
 }
 
-/// The twelve months or years of a zoomed-out view: 4 by 3.
+/// The twelve months or years of a zoomed-out view, 3 by 4, each in a
+/// cell that takes its clicks.
 fn pick_cells(l: &Layout) -> [Rect; 12] {
     let (x, y, w, h) = page_area(l);
-    let (cw, ch) = (w / 4.0, h / 3.0);
+    let (cw, ch) = (w / 3.0, h / 4.0);
     std::array::from_fn(|i| {
-        let (col, row) = ((i % 4) as f32, (i / 4) as f32);
-        (x + col * cw + 3.0, y + row * ch + (ch - PICK_H) / 2.0, cw - 6.0, PICK_H)
+        let (col, row) = ((i % 3) as f32, (i / 3) as f32);
+        (x + col * cw, y + row * ch, cw, ch)
     })
+}
+
+/// A pill `text_w` wide plus its padding, centred in `cell`.
+fn pick_pill(cell: Rect, text_w: f32) -> Rect {
+    let w = (text_w + 2.0 * PICK_PAD).min(cell.2 - 8.0);
+    (cell.0 + (cell.2 - w) / 2.0, cell.1 + (cell.3 - PICK_H) / 2.0, w, PICK_H)
+}
+
+/// A month's short name: "Janv.", "Sept.", "May".
+fn month_short(month: u32, lang: Lang) -> &'static str {
+    const FR: [&str; 12] = ["Janv.", "Févr.", "Mars", "Avr.", "Mai", "Juin", "Juil.", "Août", "Sept.", "Oct.", "Nov.", "Déc."];
+    const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let i = month.clamp(1, 12) as usize - 1;
+    if lang == Lang::Fr { FR[i] } else { EN[i] }
 }
 
 /// Where to draw `block` for its ink to sit at the centre of `r`: digits
@@ -1303,6 +1322,7 @@ struct Formats {
     weekday: IDWriteTextFormat,
     week_num: IDWriteTextFormat,
     day_normal: IDWriteTextFormat,
+    pick: IDWriteTextFormat,
     day_today: IDWriteTextFormat,
     section: IDWriteTextFormat,
     city: IDWriteTextFormat,
@@ -1333,6 +1353,7 @@ impl Formats {
             weekday: gfx.text_format(font, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             week_num: gfx.text_format(font, 10.5, DWRITE_FONT_WEIGHT_NORMAL)?,
             day_normal: gfx.text_format(font, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            pick: gfx.text_format(font, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             day_today: gfx.text_format(font, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             section: gfx.text_format(font, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             city: gfx.text_format(font, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
@@ -1547,6 +1568,8 @@ pub struct CalendarPanel {
     zoom: Zoom,
     /// The title's width, for its hover and clicks.
     title_w: f32,
+    /// The zoomed-out view's pills, for their hover.
+    pick_pills: [Rect; 12],
     selected: Option<Date>,
     cells: [DayCell; DAY_ROWS * DAY_COLS],
     weeks: [u32; DAY_ROWS],
@@ -1689,6 +1712,7 @@ impl CalendarPanel {
             view_month,
             zoom: Zoom::Days,
             title_w: 0.0,
+            pick_pills: [(0.0, 0.0, 0.0, 0.0); 12],
             selected: None,
             cells,
             weeks,
@@ -2145,7 +2169,7 @@ impl CalendarPanel {
                 let t = self.layout.cal_title;
                 Some(((t.0 - 6.0, t.1, self.title_w + 12.0, t.3), 7.0))
             }
-            Some(Hit::Pick(i)) => Some((pick_cells(&self.layout)[i], PICK_H / 2.0)),
+            Some(Hit::Pick(i)) => Some((self.pick_pills[i], PICK_H / 2.0)),
             Some(Hit::Notifications) => Some((self.layout.notifications_btn, 9.0)),
             Some(Hit::DateTimeSettings) => Some((self.layout.datetime_btn, 9.0)),
             None => None,
@@ -2354,15 +2378,16 @@ impl CalendarPanel {
 
     /// The twelve months of the year shown, or twelve years around its
     /// decade, to pick from.
-    fn draw_picks(&self, gfx: &Gfx, surface: &CompositionDrawingSurface, (ox, oy): (f32, f32)) -> Result<()> {
+    fn draw_picks(&mut self, gfx: &Gfx, surface: &CompositionDrawingSurface, (ox, oy): (f32, f32)) -> Result<()> {
         let f = &self.formats;
         let today = self.data.today;
         let first = decade_start(self.view_year);
+        // Its name, then whether it is in the decade, today's, the one shown.
         let picks: Vec<(String, bool, bool, bool)> = (0..12)
             .map(|i| match self.zoom {
                 Zoom::Months => {
                     let m = i as u32 + 1;
-                    let label = month_name(m, self.lang).to_string();
+                    let label = month_short(m, self.lang).to_string();
                     (label, true, self.view_year == today.year && m == today.month, m == self.view_month)
                 }
                 _ => {
@@ -2371,30 +2396,33 @@ impl CalendarPanel {
                 }
             })
             .collect();
+        let cells = pick_cells(&self.layout);
+        // One line box for all, so that every name sits on the same
+        // baseline whatever its letters.
         let blocks = picks
             .iter()
-            .map(|(label, ..)| f.text(gfx, label, &f.day_normal, DAY_ROW_H, true))
+            .zip(&cells)
+            .map(|((label, ..), cell)| f.trimmed(gfx, label, &f.pick, cell.2 - 8.0, PICK_H, true))
             .collect::<Result<Vec<_>>>()?;
-        let cells = pick_cells(&self.layout);
+        let pills: [Rect; 12] = std::array::from_fn(|i| pick_pill(cells[i], blocks[i].width));
         gfx.draw(surface, self.s, |ctx| {
-            for ((cell, (_, inside, today, shown)), block) in cells.iter().zip(&picks).zip(&blocks) {
-                let r = (cell.0 - ox, cell.1 - oy, cell.2, cell.3);
-                if *today {
+            for ((pill, (_, inside, today, shown)), block) in pills.iter().zip(&picks).zip(&blocks) {
+                let r = (pill.0 - ox, pill.1 - oy, pill.2, pill.3);
+                if *shown {
                     gfx::fill_rounded(ctx, d2d_rect(r), PICK_H / 2.0, TODAY_BLUE)?;
-                } else if *shown {
-                    gfx::fill_rounded(ctx, d2d_rect(r), PICK_H / 2.0, SELECTED_FILL)?;
-                    gfx::stroke_rounded(ctx, gfx::rect(r.0 + 0.5, r.1 + 0.5, r.2 - 1.0, r.3 - 1.0), PICK_H / 2.0 - 0.5, 1.0, SELECTED_RING)?;
                 }
-                let color = match (*today, *inside) {
-                    (true, _) => Color::rgba(255, 255, 255, 255),
-                    (false, true) => DAY_CURRENT,
-                    (false, false) => DAY_ADJACENT,
+                let color = match (*shown, *today, *inside) {
+                    (true, ..) => Color::rgba(255, 255, 255, 255),
+                    (false, true, _) => TODAY_TEXT,
+                    (false, false, true) => DAY_CURRENT,
+                    (false, false, false) => DAY_ADJACENT,
                 };
-                let (x, y) = ink_centred(block, r);
-                gfx::draw_text(ctx, block, x, y, color)?;
+                gfx::draw_text(ctx, block, r.0 + (r.2 - block.width) / 2.0, r.1, color)?;
             }
             Ok(())
-        })
+        })?;
+        self.pick_pills = pills;
+        Ok(())
     }
 
     fn redraw(&mut self, gfx: &Gfx) -> Result<()> {
