@@ -24,6 +24,12 @@ Last updated: 2026-12-20.
   hour per address, used up here by development checks), Taskless reads
   where `releases/latest` redirects and checks that the installer of
   that tag exists. Checked live while the API answered 403.
+- BeamNG.drive minimized itself about a second after each restore: its
+  switch to exclusive full screen sends WM_DISPLAYCHANGE, the rebuild
+  that follows recreated every dock, and a new topmost window over the
+  game took it out of full screen. Docks whose screen is unchanged are
+  now kept, as bars already were. The log says how many were kept. Not
+  yet tried with the game.
 
 ## Clock & Calendar panel, update checker, interactive site, and adaptive bar fix (2026-12-20)
 

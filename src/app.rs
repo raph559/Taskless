@@ -738,7 +738,7 @@ const ICON_CONFIG: char = '\u{E713}';
 const ICON_UPDATE: char = '\u{E896}';
 const ICON_QUIT: char = '\u{E7E8}';
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rebuild {
     Displays,
     Explorer,
@@ -1487,7 +1487,7 @@ impl App {
 
     fn build_ui(&mut self) -> Result<()> {
         self.update_bars(None);
-        self.build_docks();
+        self.build_docks(None);
         Ok(())
     }
 
@@ -1562,15 +1562,33 @@ impl App {
         changed
     }
 
-    fn build_docks(&mut self) {
+    /// The docks, one per screen chosen. After a display change, a dock
+    /// whose screen is unchanged is kept: a game switching to exclusive
+    /// full screen sends one, and a new topmost window shown over it took
+    /// it out of full screen, which minimized it (BeamNG).
+    fn build_docks(&mut self, reason: Option<Rebuild>) {
         self.cancel_dock_drag();
         self.dock_press = None;
         self.dock_button = None;
         self.start_dock = None;
-        for mut d in self.docks.drain(..) {
-            d.destroy();
-        }
+        let mut old = std::mem::take(&mut self.docks);
         for m in self.dock_monitors() {
+            if reason == Some(Rebuild::Displays)
+                && let Some(i) = old.iter().position(|d| {
+                    d.monitor.handle == m.handle && d.monitor.name == m.name && d.monitor.rect == m.rect && d.monitor.scale == m.scale
+                })
+            {
+                let mut dock = old.remove(i);
+                match dock.restyle(&self.gfx, &m, &self.config, self.lang, true) {
+                    Ok(true) => {
+                        self.docks.push(dock);
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => crate::log!("dock restyle: {e}"),
+                }
+                dock.destroy();
+            }
             match Dock::new(
                 &self.gfx,
                 SURFACE_CLASS,
@@ -1582,6 +1600,9 @@ impl App {
                 Ok(d) => self.docks.push(d),
                 Err(e) => crate::log!("dock on {}: {e}", m.name),
             }
+        }
+        for mut d in old {
+            d.destroy();
         }
     }
 
@@ -3595,7 +3616,10 @@ impl App {
             }
         }
         self.update_bars(Some(reason));
-        self.build_docks();
+        let before: Vec<isize> = self.docks.iter().map(|d| d.hwnd.0 as isize).collect();
+        self.build_docks(Some(reason));
+        let kept = self.docks.iter().filter(|d| before.contains(&(d.hwnd.0 as isize))).count();
+        crate::log!("rebuild ({reason:?}): {kept} of {} docks kept", self.docks.len());
         self.displays.changed(self.host);
         if let Some(settings) = &mut self.settings {
             settings.refresh_displays(&self.gfx);
