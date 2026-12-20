@@ -518,7 +518,7 @@ pub static SETTINGS: &[Setting] = &[
         .needs(|c| c.dock.minimize_into_dock),
     speed("windows", "Vitesse des fenêtres", "Window speed")
         .sub("Réduction, retour et lancement", "Minimize, restore and launch")
-        .words("réduire minimiser replier repli ouvrir durée temps rapide lent accélérer duration time fast slow")
+        .words("réduire minimiser replier repli ouvrir durée temps rapide lent accélérer ralentir minimize restore launch duration time fast slow")
         .needs(|c| c.dock.minimize_into_dock),
     speed("dock", "Apparition du dock", "Dock coming up")
         .sub("Quand il se montre et se cache", "As it shows and hides")
@@ -1071,6 +1071,7 @@ mod tests {
         // What it does, in other words.
         assert!(keys("zoom").contains(&"magnification"));
         assert!(keys("repli des fenêtres").contains(&"windows"));
+        assert!(keys("minimize").contains(&"windows"));
         assert!(keys("accélérer animation").contains(&"animation_speed"));
         assert!(keys("apparition dock").contains(&"dock"));
         // A choice's name.
