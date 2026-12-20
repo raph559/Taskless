@@ -4,6 +4,7 @@
 
 mod app;
 mod bar_preview;
+mod calendar;
 mod config;
 mod control;
 mod dock;
