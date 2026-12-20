@@ -586,7 +586,7 @@ impl Dock {
         self.text = config.theme.text;
         self.font = config.theme.font.clone();
         self.lang = lang;
-        if self.hidden || self.fullscreen {
+        if self.out_of_sight() {
             // Out of sight by the new height.
             self.slide_stage(gfx, true)?;
         }
@@ -625,20 +625,23 @@ impl Dock {
         }
         self.fullscreen = on;
         if on {
-            self.slide_stage(gfx, true)?;
             self.leave_near();
             self.show_hint()?;
-            self.pause_refraction();
-            self.label.frame.SetOpacity(0.0)?;
-            unsafe {
-                SetTimer(
-                    Some(self.hwnd),
-                    TIMER_FULLSCREEN,
-                    Motion::Dock.wait(SLIDE_OUT_MS as u64) + 40,
-                    None,
-                );
+            if !self.menu_open {
+                self.slide_stage(gfx, true)?;
+                self.pause_refraction();
+                self.label.frame.SetOpacity(0.0)?;
+                unsafe {
+                    SetTimer(
+                        Some(self.hwnd),
+                        TIMER_FULLSCREEN,
+                        Motion::Dock.wait(SLIDE_OUT_MS as u64) + 40,
+                        None,
+                    );
+                }
             }
         } else {
+            self.hidden = self.should_hide();
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_FULLSCREEN);
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -1102,7 +1105,7 @@ impl Dock {
             // Started when the dock shows, not while it is out of sight.
             let (fails, last) = self.refraction_failures;
             let recent = last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5));
-            if self.hidden || self.fullscreen || fails >= 3 || recent {
+            if self.out_of_sight() || fails >= 3 || recent {
                 return;
             }
         }
@@ -1198,7 +1201,7 @@ impl Dock {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_RELEASE);
         }
-        if !(self.hidden || self.fullscreen) {
+        if !self.out_of_sight() {
             return;
         }
         if let Some((_, sprite, _)) = self.refraction_view.take()
@@ -1336,6 +1339,7 @@ impl Dock {
     /// space above it while hovered.
     fn update_region(&self, hovered: bool) {
         let edge = (2.0 * self.scale).round().max(2.0);
+        let hidden = self.out_of_sight();
         let (l, t, r, b) = dock_layout::hit_region(
             self.pill,
             self.pill_top,
@@ -1343,7 +1347,7 @@ impl Dock {
             self.reach(),
             edge,
             self.halo,
-            self.hidden,
+            hidden,
             hovered,
         );
         let rect = |(l, t, r, b): (f32, f32, f32, f32)| RECT {
@@ -1353,10 +1357,10 @@ impl Dock {
             bottom: b.ceil() as i32,
         };
         let mut rects = vec![rect((l, t, r, b))];
-        if !self.hidden {
+        if !hidden {
             rects.extend_from_slice(&self.exit_regions);
         }
-        if self.hidden && self.hint.is_some() {
+        if hidden && !self.fullscreen && self.hint.is_some() {
             // Pointing at the hint brings the dock back too.
             let center = (self.pill.0 + self.pill.1) / 2.0;
             rects.push(rect(dock_layout::hint_rect(center, self.win_h, self.scale)));
@@ -1364,7 +1368,7 @@ impl Dock {
             // move there brightens the hint and gives the area back to the
             // window below (see `approach`). If the pointer already rests
             // there, that happens now.
-            if !self.near.get() && !self.fullscreen {
+            if !self.near.get() {
                 let zone = self.approach_zone();
                 if self.pointer().is_some_and(|(x, y)| dock_layout::contains(zone, x, y)) {
                     self.enter_near();
@@ -1531,15 +1535,18 @@ impl Dock {
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Option<usize> {
-        if self.hidden || (y as f32) < self.pill_top - self.icon * self.amount - 4.0 {
+        if self.out_of_sight() || (y as f32) < self.pill_top - self.icon * self.amount - 4.0 {
             return None;
         }
         dock_layout::hit(&self.slots, x as f32, self.spacing).filter(|&i| self.items[i].is_icon())
     }
 
     pub fn on_mouse_move(&mut self, gfx: &Gfx, x: i32, y: i32) -> Result<()> {
+        if self.fullscreen && !self.menu_open {
+            return Ok(());
+        }
         let (xf, yf) = (x as f32, y as f32);
-        if self.hidden && !self.hover && self.hint.is_some() && !self.demo {
+        if !self.fullscreen && self.hidden && !self.hover && self.hint.is_some() && !self.demo {
             // Only the edge strip and the hint bring the dock back; the
             // area around them only brightens the hint.
             let center = (self.pill.0 + self.pill.1) / 2.0;
@@ -1568,7 +1575,7 @@ impl Dock {
         let entering = !self.hover;
         if entering {
             self.hover = true;
-            if self.hidden {
+            if !self.fullscreen && self.hidden {
                 // The pointer reached the edge strip: bring the dock back.
                 self.peeking = true;
                 self.apply_visibility(gfx)?;
@@ -1724,7 +1731,6 @@ impl Dock {
         // In full screen, reveal the dock with its menu and hide both
         // together. This also covers Start opened with the Windows key.
         if self.fullscreen {
-            self.hidden = !open;
             if open {
                 self.label.frame.SetOpacity(0.0)?;
                 unsafe {
@@ -1745,6 +1751,10 @@ impl Dock {
                 self.resume_refraction(gfx);
                 self.update_region(self.hover);
             } else {
+                self.hover = false;
+                self.hovered = None;
+                let _ = self.fade_amount(gfx, 0.0, LEAVE_MS);
+                self.follow_shape(self.pointer_x, 0.0);
                 self.slide_stage(gfx, true)?;
                 self.pause_refraction();
                 self.label.frame.SetOpacity(0.0)?;
@@ -1833,10 +1843,17 @@ impl Dock {
         self.apply_visibility(gfx)
     }
 
+    fn should_hide(&self) -> bool {
+        should_hide(self.covered, self.hover, self.peeking, self.menu_open, self.receiving)
+    }
+
+    fn out_of_sight(&self) -> bool {
+        out_of_sight(self.hidden, self.fullscreen, self.menu_open)
+    }
+
     /// Slides the dock out of sight or back, as its state requires.
     fn apply_visibility(&mut self, gfx: &Gfx) -> Result<()> {
-        let hide =
-            self.covered && !self.hover && !self.peeking && !self.menu_open && !self.receiving;
+        let hide = self.should_hide();
         if hide == self.hidden {
             return Ok(());
         }
@@ -2110,7 +2127,7 @@ impl Dock {
     /// smaller box than the icon).
     fn icon_rect(&self, n: usize) -> Option<(f32, f32, f32, f32)> {
         let &(l, r) = self.slots.get(n)?;
-        let amount = if self.hover && !self.hidden { self.amount } else { 0.0 };
+        let amount = if self.hover && !self.out_of_sight() { self.amount } else { 0.0 };
         let left = dock_layout::warp(l, self.pointer_x, amount, self.radius);
         let right = dock_layout::warp(r, self.pointer_x, amount, self.radius);
         let bottom = self.pill_top + self.padding + self.icon;
@@ -2567,4 +2584,46 @@ pub(crate) fn draw_start_logo(ctx: &ID2D1DeviceContext, px: f32) -> Result<()> {
         gfx::fill_rounded(ctx, r, px * 0.03, shade)?;
     }
     Ok(())
+}
+
+fn should_hide(
+    covered: bool,
+    hover: bool,
+    peeking: bool,
+    menu_open: bool,
+    receiving: bool,
+) -> bool {
+    covered && !hover && !peeking && !menu_open && !receiving
+}
+
+fn out_of_sight(hidden: bool, fullscreen: bool, menu_open: bool) -> bool {
+    if fullscreen { !menu_open } else { hidden }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_visibility_tracks_menu_without_corrupting_desktop_state() {
+        // Uncovered desktop dock: visible at rest, hidden during full screen,
+        // shown again while Start/menu holds it open, then back to visible
+        // when full screen ends.
+        let hidden = should_hide(false, false, false, false, false);
+        assert!(!hidden);
+        assert!(!out_of_sight(hidden, false, false));
+        assert!(out_of_sight(hidden, true, false));
+        assert!(!out_of_sight(hidden, true, true));
+        assert!(out_of_sight(hidden, true, false));
+        assert!(!out_of_sight(hidden, false, false));
+    }
+
+    #[test]
+    fn covered_dock_stays_hidden_after_fullscreen_ends() {
+        let hidden = should_hide(true, false, false, false, false);
+        assert!(hidden);
+        assert!(!out_of_sight(hidden, true, true));
+        assert!(out_of_sight(hidden, true, false));
+        assert!(out_of_sight(hidden, false, false));
+    }
 }

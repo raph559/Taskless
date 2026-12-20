@@ -808,6 +808,11 @@ struct App {
     start_files_again: bool,
     /// The Start panel stays open behind its power menu.
     start_hold: bool,
+    /// The dock opened alongside the Start panel.
+    start_dock: Option<usize>,
+    /// The dock whose context menu is opening (keeps a full-screen dock up
+    /// while `Menu::open` synchronously dismisses Start).
+    dock_menu_opening: Option<usize>,
     /// The front window's close button pressed (window, point, when); and
     /// when its still was shown ahead of the close.
     close_press: Option<(isize, POINT, std::time::Instant, u32, bool)>,
@@ -818,6 +823,8 @@ struct App {
     /// Where a dock was last pressed (dock, point, item): a release away
     /// from it is no click.
     dock_press: Option<(usize, i32, i32, Option<usize>)>,
+    /// A dock with a right- or middle-button press on an item in progress.
+    dock_button: Option<usize>,
     /// When the minimize copy was shown ahead of the minimize.
     hold_early: Option<std::time::Instant>,
     ghost_early: Option<std::time::Instant>,
@@ -1149,10 +1156,13 @@ impl App {
             start_files_busy: false,
             start_files_again: false,
             start_hold: false,
+            start_dock: None,
+            dock_menu_opening: None,
             close_press: None,
             unconfirmed: Vec::new(),
             dock_drag: None,
             dock_press: None,
+            dock_button: None,
             hold_early: None,
             ghost_early: None,
             bar_color_checks: 0,
@@ -1406,6 +1416,9 @@ impl App {
 
     fn build_docks(&mut self) {
         self.cancel_dock_drag();
+        self.dock_press = None;
+        self.dock_button = None;
+        self.start_dock = None;
         for mut d in self.docks.drain(..) {
             d.destroy();
         }
@@ -1955,7 +1968,10 @@ impl App {
             }
         }
         // Start does not take focus from its submenus. Dismiss them on an
-        // outside press and consume that press on the panel.
+        // outside press and consume that press on the panel. A visible dock
+        // icon under the press handles dismissing Start and its submenus on
+        // button up or drag so a full-screen dock stays up until the click
+        // lands.
         if what == PRESS
             && let Some((m, context)) = &self.menu
             && matches!(context, MenuContext::StartApp(_) | MenuContext::StartFile(_) | MenuContext::Power)
@@ -1966,7 +1982,7 @@ impl App {
                 && pt.x < r.right
                 && pt.y >= r.top
                 && pt.y < r.bottom;
-            if !on_menu {
+            if !on_menu && !self.dock_item_at(pt) {
                 let on_panel = self.start.as_ref().is_some_and(|p| {
                     let mut r = RECT::default();
                     unsafe { GetWindowRect(p.hwnd, &mut r) }.is_ok()
@@ -1993,12 +2009,8 @@ impl App {
             };
             let on_ours = self.start.as_ref().is_some_and(|p| inside(p.hwnd))
                 || self.menu.as_ref().is_some_and(|(m, _)| inside(m.hwnd))
-                || self.docks.iter().any(|d| {
-                    let mut c = pt;
-                    inside(d.hwnd)
-                        && unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(d.hwnd, &mut c) }.as_bool()
-                        && d.hit(c.x, c.y).is_some_and(|i| d.items[i].kind == Kind::Start)
-                })
+                || self.peek.as_ref().is_some_and(|p| p.revealed && inside(p.hwnd))
+                || self.dock_item_at(pt)
                 || self.bars.iter().any(|b| {
                     let mut c = pt;
                     inside(b.hwnd)
@@ -3301,9 +3313,12 @@ impl App {
                 dock.destroy();
             }
             if docks_changed {
-                // Flights aim at docks by index.
+                // Flights and overlay holds aim at docks by index.
                 self.flight_docks.clear();
                 self.flight_aims.clear();
+                self.dock_press = None;
+                self.dock_button = None;
+                self.start_dock = None;
                 changed = true;
             }
         }
@@ -4766,9 +4781,13 @@ impl App {
                 _ => None,
             };
         }
-        // A press on the bar or a dock closes an open menu or switcher (they
-        // never take the focus, so the open panel is not told otherwise).
-        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && self.menu.is_some() {
+        // A press on the bar closes an open menu (bars never take the focus).
+        // Docks close open menus inside `handle_dock` after recording the
+        // pressed item so a full-screen dock stays open until release.
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+            && self.menu.is_some()
+            && !self.docks.iter().any(|d| d.hwnd == hwnd)
+        {
             self.close_menu(false);
         }
         if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
@@ -5155,6 +5174,7 @@ impl App {
             drag.dragging = true;
             let _ = self.docks[d].lift(&self.gfx, &drag.key, true);
             self.close_peek();
+            self.close_start(false);
         }
         let Some(drag) = self.dock_drag.as_mut() else {
             return;
@@ -5206,7 +5226,9 @@ impl App {
     /// Called while rebuilding the dock or when the pressed item is gone.
     /// The next model refresh restores the last committed order.
     fn cancel_dock_drag(&mut self) {
-        self.take_dock_drag(false);
+        if self.take_dock_drag(false).is_some() {
+            self.sync_dock_menu_open();
+        }
     }
 
     fn forget_recent(&mut self, dock: usize, key: &str, dragged: bool) {
@@ -5223,6 +5245,7 @@ impl App {
         let dock = &self.docks[drag.dock];
         let Some(at) = dock.items.iter().position(|i| i.key == drag.key) else {
             self.refresh_dock_items();
+            self.sync_dock_menu_open();
             return;
         };
         let item = &dock.items[at];
@@ -5258,6 +5281,7 @@ impl App {
             // Also revert the preview if saving a changed pin list failed.
             self.refresh_dock_items();
         }
+        self.sync_dock_menu_open();
     }
 
     fn handle_dock(&mut self, d: usize, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Outcome> {
@@ -5265,12 +5289,14 @@ impl App {
         let dock = &mut self.docks[d];
         match msg {
             WM_LBUTTONDOWN => {
-                self.dock_press = Some((d, x, y, dock.hit(x, y)));
+                let hit = dock.hit(x, y);
+                let hit_is_start = hit.is_some_and(|i| dock.items[i].kind == Kind::Start);
+                self.dock_press = Some((d, x, y, hit));
                 // Recents can be pulled away but never enter the app row.
                 let draggable = |it: &dock_model::Item| {
                     matches!(it.kind, Kind::Pinned | Kind::Running | Kind::Recent) && it.app.is_some()
                 };
-                if let Some(i) = dock.hit(x, y).filter(|&i| draggable(&dock.items[i])) {
+                if let Some(i) = hit.filter(|&i| draggable(&dock.items[i])) {
                     let item = &dock.items[i];
                     let n = dock.items[..i].iter().filter(|it| it.kind == Kind::Pinned).count();
                     if cfg!(debug_assertions) {
@@ -5290,12 +5316,28 @@ impl App {
                         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(dock.hwnd);
                     }
                 }
+                if self.menu.is_some() {
+                    if self.start_hold && hit_is_start {
+                        self.start_hold = false;
+                    }
+                    self.close_menu(false);
+                }
+                return Some(Outcome::Done(LRESULT(0)));
+            }
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                if dock.hit(x, y).is_some() {
+                    self.dock_button = Some(d);
+                }
+                if self.menu.is_some() {
+                    self.close_menu(false);
+                }
                 return Some(Outcome::Done(LRESULT(0)));
             }
             WM_CAPTURECHANGED if self.dock_drag.as_ref().is_some_and(|g| g.dock == d) => {
                 if self.take_dock_drag(false).is_some_and(|g| g.order.is_some()) {
                     self.refresh_dock_items();
                 }
+                self.sync_dock_menu_open();
                 return Some(Outcome::Done(LRESULT(0)));
             }
             WM_MOUSEMOVE if self.dock_drag.as_ref().is_some_and(|g| g.dock == d) => {
@@ -5324,6 +5366,18 @@ impl App {
             }
             WM_MOUSELEAVE => {
                 let _ = dock.on_mouse_leave(&self.gfx);
+                let mut sync = false;
+                if self.dock_button == Some(d) {
+                    self.dock_button = None;
+                    sync = true;
+                }
+                if self.dock_drag.is_none() && self.dock_press.is_some_and(|(pd, ..)| pd == d) {
+                    self.dock_press = None;
+                    sync = true;
+                }
+                if sync {
+                    self.sync_dock_menu_open();
+                }
                 // Not shown yet: they go at once; shown: the pointer may be
                 // on its way up to them.
                 match &self.peek {
@@ -5356,9 +5410,10 @@ impl App {
                     self.end_dock_drag();
                     return Some(Outcome::Done(LRESULT(0)));
                 }
+                let mut drag_matched = true;
                 if let Some(press) = self.dock_drag.take() {
                     if dock.hit(x, y).is_none_or(|i| dock.items[i].key != press.key) {
-                        self.dock_press = None;
+                        drag_matched = false;
                     }
                     unsafe {
                         let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -5366,45 +5421,68 @@ impl App {
                 }
                 // A click must end on the same item near the press point.
                 // Moving a recent app beyond the drag threshold cancels the
-                // click.
-                let press = self.dock_press.take();
+                // click. Keep `dock_press` set through `click_item` so a
+                // full-screen dock stays open while closing Peek or starting
+                // a flight from the clicked icon.
+                let press = self.dock_press;
                 let dock = &mut self.docks[d];
                 let s = dock.scale();
-                let held_still = press.is_some_and(|(pd, px, py, pi)| {
-                    pd == d
-                        && ((x - px).abs() as f32) < 8.0 * s
-                        && ((y - py).abs() as f32) < 8.0 * s
-                        && pi == dock.hit(x, y)
-                });
-                if held_still && let Some(i) = dock.hit(x, y) {
+                let hit = dock.hit(x, y);
+                let held_still = drag_matched
+                    && press.is_some_and(|(pd, px, py, pi)| {
+                        pd == d
+                            && ((x - px).abs() as f32) < 8.0 * s
+                            && ((y - py).abs() as f32) < 8.0 * s
+                            && pi == hit
+                    });
+                if held_still && let Some(i) = hit {
                     self.close_peek();
                     self.click_item(d, i, false);
+                } else {
+                    let pressed_start = press
+                        .and_then(|(pd, _, _, pi)| pi.and_then(|i| self.docks.get(pd)?.items.get(i)))
+                        .is_some_and(|it| it.kind == Kind::Start);
+                    if !pressed_start {
+                        self.close_start(false);
+                    }
                 }
+                self.dock_press = None;
+                self.sync_dock_menu_open();
             }
             WM_MBUTTONUP => {
                 if let Some(i) = dock.hit(x, y) {
                     self.close_peek();
                     self.click_item(d, i, true);
                 }
+                if self.dock_button == Some(d) {
+                    self.dock_button = None;
+                    self.sync_dock_menu_open();
+                }
             }
             WM_RBUTTONUP => {
-                let i = dock.hit(x, y)?;
-                let key = dock.items[i].key.clone();
-                #[cfg(debug_assertions)]
-                crate::log!(
-                    "dock: menu {} hwnd {:?}",
-                    key,
-                    dock.items[i].windows.iter().map(|w| w.0 as isize).collect::<Vec<_>>()
-                );
-                let at = dock.menu_anchor(i);
-                let window = dock.items[i].windows.first().copied();
-                let (items, commands) = self.dock_menu(d, i)?;
-                self.open_menu(
-                    items,
-                    at,
-                    crate::menu::Placement::Above,
-                    MenuContext::DockItem(d, key, window, commands),
-                );
+                if let Some(i) = dock.hit(x, y) {
+                    let key = dock.items[i].key.clone();
+                    #[cfg(debug_assertions)]
+                    crate::log!(
+                        "dock: menu {} hwnd {:?}",
+                        key,
+                        dock.items[i].windows.iter().map(|w| w.0 as isize).collect::<Vec<_>>()
+                    );
+                    let at = dock.menu_anchor(i);
+                    let window = dock.items[i].windows.first().copied();
+                    if let Some((items, commands)) = self.dock_menu(d, i) {
+                        self.open_menu(
+                            items,
+                            at,
+                            crate::menu::Placement::Above,
+                            MenuContext::DockItem(d, key, window, commands),
+                        );
+                    }
+                }
+                if self.dock_button == Some(d) {
+                    self.dock_button = None;
+                    self.sync_dock_menu_open();
+                }
             }
             _ => return None,
         }
@@ -6403,6 +6481,7 @@ impl App {
                 } else {
                     apps::win_shortcut(None);
                 }
+                return;
             }
             Kind::Trash => {
                 crate::log!("click: Recycle Bin");
@@ -6430,30 +6509,31 @@ impl App {
                 }
                 let fg = unsafe { GetForegroundWindow() };
                 if live.is_empty() || new_instance {
-                    let Some(app) = &item.app else { return };
-                    let starting = self
-                        .launching
-                        .get(&item.key)
-                        .is_some_and(|t| t.elapsed() < LAUNCH_GRACE);
-                    if starting && !new_instance {
-                        crate::log!("click: {name}: still starting, not launching again");
-                    } else {
-                        // Waited for before launching: its window may show
-                        // before ShellExecute returns.
-                        self.expect_launch(dock, &item);
-                        let explorer = app.identity.aumid.as_deref()
-                            == apps::explorer_identity().aumid.as_deref();
-                        self.launching
-                            .insert(item.key.clone(), std::time::Instant::now());
-                        self.launch_in_background(
-                            name.to_string(),
-                            item.key.clone(),
-                            app.launch.clone(),
-                            new_instance && explorer && !live.is_empty(),
-                        );
-                    }
-                    if let Some(d) = self.docks.get(dock) {
-                        let _ = d.bounce(&self.gfx, index);
+                    if let Some(app) = &item.app {
+                        let starting = self
+                            .launching
+                            .get(&item.key)
+                            .is_some_and(|t| t.elapsed() < LAUNCH_GRACE);
+                        if starting && !new_instance {
+                            crate::log!("click: {name}: still starting, not launching again");
+                        } else {
+                            // Waited for before launching: its window may show
+                            // before ShellExecute returns.
+                            self.expect_launch(dock, &item);
+                            let explorer = app.identity.aumid.as_deref()
+                                == apps::explorer_identity().aumid.as_deref();
+                            self.launching
+                                .insert(item.key.clone(), std::time::Instant::now());
+                            self.launch_in_background(
+                                name.to_string(),
+                                item.key.clone(),
+                                app.launch.clone(),
+                                new_instance && explorer && !live.is_empty(),
+                            );
+                        }
+                        if let Some(d) = self.docks.get(dock) {
+                            let _ = d.bounce(&self.gfx, index);
+                        }
                     }
                 } else if self.config.dock.click_minimizes
                     && live.len() == 1
@@ -6474,6 +6554,9 @@ impl App {
                 }
             }
         }
+        // Dismiss Start after activating or launching so `SetForegroundWindow`
+        // runs while Start still owns the foreground.
+        self.close_start(false);
     }
 
     fn dock_menu(&self, dock: usize, index: usize) -> Option<(Vec<crate::menu::Item>, Vec<displays::Command>)> {
@@ -6692,10 +6775,10 @@ impl App {
         }
         p.reveal(&self.gfx);
         let d = p.dock;
-        if let Some(dock) = self.docks.get_mut(d) {
-            let _ = dock.set_menu_open(&self.gfx, true);
+        if let Some(dock) = self.docks.get(d) {
             let _ = dock.hide_label();
         }
+        self.sync_dock_menu_open();
         // Cards whose still is late show without it.
         unsafe {
             SetTimer(Some(self.host), TIMER_PEEK_SHOW, crate::peek::STILL_WAIT_MS, None);
@@ -6725,12 +6808,10 @@ impl App {
             .and_then(|a| crate::icon::load(&self.gfx, &a.icon));
         // Switching apps: the last cards go at once.
         if let Some(mut p) = self.peek.take() {
-            if p.revealed
-                && let Some(dock) = self.docks.get_mut(p.dock)
-            {
-                let _ = dock.set_menu_open(&self.gfx, false);
-            }
             p.destroy();
+            if p.revealed {
+                self.sync_dock_menu_open();
+            }
         }
         match crate::peek::Peek::open(
             &self.gfx,
@@ -7502,9 +7583,7 @@ impl App {
             p.destroy();
             return;
         }
-        if let Some(dock) = self.docks.get_mut(p.dock) {
-            let _ = dock.set_menu_open(&self.gfx, false);
-        }
+        self.sync_dock_menu_open();
         if p.begin_close(&self.gfx).is_err() {
             p.destroy();
             return;
@@ -7628,8 +7707,9 @@ impl App {
                     }
                     (Some(crate::peek::Hit::Window(w)), _) => {
                         crate::log!("peek: bring back {}", window_label(w));
-                        self.close_peek();
                         self.bring_back(dock, w);
+                        self.close_peek();
+                        self.close_start(false);
                     }
                     (None, _) => {}
                 }
@@ -7639,6 +7719,39 @@ impl App {
         Some(Outcome::Done(LRESULT(0)))
     }
 
+    /// Whether `pt` (screen pixels) lands directly on an unobstructed dock item.
+    fn dock_item_at(&self, pt: POINT) -> bool {
+        let under = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
+        self.docks.iter().any(|d| {
+            let mut c = pt;
+            under == d.hwnd
+                && unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(d.hwnd, &mut c) }.as_bool()
+                && d.hit(c.x, c.y).is_some()
+        })
+    }
+
+    fn dock_hold(&self) -> DockHold {
+        DockHold {
+            start_dock: self.start.is_some().then_some(self.start_dock).flatten(),
+            menu_dock: match &self.menu {
+                Some((_, MenuContext::DockItem(d, ..))) => Some(*d),
+                _ => None,
+            },
+            menu_opening: self.dock_menu_opening,
+            peek_dock: self.peek.as_ref().filter(|p| p.revealed).map(|p| p.dock),
+            press_dock: self.dock_press.and_then(|(d, _, _, hit)| hit.map(|_| d)),
+            drag_dock: self.dock_drag.as_ref().map(|g| g.dock),
+            button_dock: self.dock_button,
+        }
+    }
+
+    fn sync_dock_menu_open(&mut self) {
+        let hold = self.dock_hold();
+        for (d, dock) in self.docks.iter_mut().enumerate() {
+            let _ = dock.set_menu_open(&self.gfx, hold.holds(d));
+        }
+    }
+
     fn open_menu(
         &mut self,
         items: Vec<crate::menu::Item>,
@@ -7646,6 +7759,10 @@ impl App {
         placement: crate::menu::Placement,
         context: MenuContext,
     ) {
+        self.dock_menu_opening = match &context {
+            MenuContext::DockItem(d, ..) => Some(*d),
+            _ => None,
+        };
         self.close_menu(false);
         self.close_peek();
         // The hidden tray icons come as a small grid of images, as on
@@ -7655,7 +7772,7 @@ impl App {
         } else {
             crate::menu::Style::List
         };
-        match crate::menu::Menu::open(
+        let opened = crate::menu::Menu::open(
             &self.gfx,
             SURFACE_CLASS,
             &self.config,
@@ -7664,14 +7781,19 @@ impl App {
             placement,
             style,
             true,
+        );
+        // `Menu::open` calls `SetForegroundWindow` re-entrantly while `App` is
+        // borrowed, so Start's `WM_ACTIVATE(WA_INACTIVE)` is dropped; close
+        // Start explicitly for menus that do not belong to it.
+        if !matches!(
+            context,
+            MenuContext::Power | MenuContext::StartApp(_) | MenuContext::StartFile(_)
         ) {
+            self.close_start(false);
+        }
+        self.dock_menu_opening = None;
+        match opened {
             Ok(menu) => {
-                if let MenuContext::DockItem(d, ..) = context
-                    && let Some(dock) = self.docks.get_mut(d)
-                {
-                    // Keep the dock up while its menu is open.
-                    let _ = dock.set_menu_open(&self.gfx, true);
-                }
                 #[cfg(debug_assertions)]
                 let mut menu = menu;
                 #[cfg(debug_assertions)]
@@ -7687,6 +7809,7 @@ impl App {
             }
             Err(e) => crate::log!("menu: {e}"),
         }
+        self.sync_dock_menu_open();
     }
 
     /// Closes the menu. `restore_focus` gives the focus back to the window
@@ -7750,9 +7873,7 @@ impl App {
             }
             Err(_) => menu.destroy(),
         }
-        for dock in &mut self.docks {
-            let _ = dock.set_menu_open(&self.gfx, false);
-        }
+        self.sync_dock_menu_open();
     }
 
     /// The Start button or the Windows key: the Start panel opens above
@@ -7800,9 +7921,8 @@ impl App {
                     p.previous = previous;
                 }
                 self.start = Some(p);
-                if let Some(dock) = from.and_then(|(d, _)| self.docks.get_mut(d)) {
-                    let _ = dock.set_menu_open(&self.gfx, true);
-                }
+                self.start_dock = from.map(|(d, _)| d);
+                self.sync_dock_menu_open();
                 self.load_start_apps(anchor);
             }
             Err(e) => crate::log!("start: {e}"),
@@ -7996,6 +8116,7 @@ impl App {
         let Some(p) = self.start.take() else {
             return;
         };
+        self.start_dock = None;
         if restore_focus && !p.previous.is_invalid() {
             unsafe {
                 let _ = SetForegroundWindow(p.previous);
@@ -8015,9 +8136,7 @@ impl App {
             }
             Err(_) => p.destroy(),
         }
-        for dock in &mut self.docks {
-            let _ = dock.set_menu_open(&self.gfx, false);
-        }
+        self.sync_dock_menu_open();
     }
 
     // Both panels use the same debounced, single-flight Windows Search
@@ -9988,6 +10107,31 @@ fn window_aspect(w: HWND) -> f32 {
         .map_or(1.6, |(w, h)| w / h)
 }
 
+/// Which dock indices are currently held open by Start, a dock menu, window
+/// previews, or an in-progress mouse press or drag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DockHold {
+    start_dock: Option<usize>,
+    menu_dock: Option<usize>,
+    menu_opening: Option<usize>,
+    peek_dock: Option<usize>,
+    press_dock: Option<usize>,
+    drag_dock: Option<usize>,
+    button_dock: Option<usize>,
+}
+
+impl DockHold {
+    fn holds(self, dock: usize) -> bool {
+        self.start_dock == Some(dock)
+            || self.menu_dock == Some(dock)
+            || self.menu_opening == Some(dock)
+            || self.peek_dock == Some(dock)
+            || self.press_dock == Some(dock)
+            || self.drag_dock == Some(dock)
+            || self.button_dock == Some(dock)
+    }
+}
+
 /// An Alt+Tab before its switcher shows: the windows, their apps' icons,
 /// when it came, and the window that held focus beforehand.
 struct PendingSwitch {
@@ -9999,6 +10143,8 @@ struct PendingSwitch {
 
 #[cfg(test)]
 mod tests {
+    use super::DockHold;
+
     #[test]
     fn clock_text_formats_with_the_given_locale() {
         let en = super::clock_text("en-US", "ddd d MMM", "HH:mm");
@@ -10018,5 +10164,42 @@ mod tests {
         ));
         assert!(!super::in_app_folder(r"C:\Apps\Steam\steam.exe", r"C:\Apps\Discord\discord.exe"));
         assert!(!super::in_app_folder(r"C:\Windows\System32\a.exe", r"C:\Windows\System32\b.exe"));
+    }
+
+    #[test]
+    fn dock_hold_keeps_dock_open_across_overlapping_overlays_and_presses() {
+        // Start holds dock 0; closing Peek on dock 0 must not drop the hold.
+        let mut hold = DockHold {
+            start_dock: Some(0),
+            peek_dock: Some(0),
+            ..Default::default()
+        };
+        assert!(hold.holds(0));
+        assert!(!hold.holds(1));
+        hold.peek_dock = None;
+        assert!(hold.holds(0));
+
+        // Pressing a dock icon keeps dock 0 up even if Start or a context menu
+        // closes on mouse down before mouse up runs.
+        hold.start_dock = None;
+        hold.press_dock = Some(0);
+        assert!(hold.holds(0));
+        hold.press_dock = None;
+        assert!(!hold.holds(0));
+
+        // Opening a dock context menu holds dock 0 while Start deactivates.
+        hold.menu_opening = Some(0);
+        assert!(hold.holds(0));
+        hold.menu_opening = None;
+        hold.menu_dock = Some(0);
+        assert!(hold.holds(0));
+        hold.menu_dock = None;
+        hold.drag_dock = Some(0);
+        assert!(hold.holds(0));
+        hold.drag_dock = None;
+        hold.button_dock = Some(0);
+        assert!(hold.holds(0));
+        hold.button_dock = None;
+        assert!(!hold.holds(0));
     }
 }

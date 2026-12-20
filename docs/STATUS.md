@@ -2,6 +2,28 @@
 
 Last updated: 2026-12-20.
 
+## Full-screen dock clicks with Start open (2026-12-20)
+
+- Pressing the Windows key over a full-screen app raises Start and that
+  screen's dock together. Previously, clicking any dock icon other than
+  Start dismissed Start on mouse-down (`WH_MOUSE_LL`), which cleared
+  `menu_open` and marked the full-screen dock hidden before mouse-up
+  ran, so `Dock::hit` returned `None` and dropped the click.
+- Mouse-down over an unobstructed dock icon now leaves Start (and Start
+  submenus) open until mouse-up or drag start; `click_item` and window
+  previews activate or launch the target while Start still owns the
+  foreground and then dismiss Start.
+- Dock hold state (`DockHold`) now tracks Start, dock context menus
+  (including the handoff while opening a menu), revealed window
+  previews, and active left/right/middle presses and drags per dock so
+  closing one overlay never hides a full-screen dock out from under
+  another. `Dock::set_menu_open` over full screen no longer overwrites
+  the desktop auto-hide `hidden` state, so uncovered docks return when
+  full screen ends.
+- 324 workspace tests pass, Clippy (`--all-targets -D warnings`) and
+  the release build are clean. Relaunched on the live desktop via
+  Explorer; both taskbars hid and work areas matched.
+
 ## Alt+Tab focus and HDR window captures (2026-12-20)
 
 - The Alt+Tab switcher now takes foreground focus when opened
