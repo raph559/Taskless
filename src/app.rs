@@ -117,11 +117,111 @@ struct DockDrag {
     order: Option<Vec<String>>,
     /// Where it was pressed (dock window pixels).
     start: (i32, i32),
+    /// Last pointer position observed during the press/drag (dock window pixels).
+    last: (i32, i32),
     dragging: bool,
     /// A pin or a recent app pulled up off the dock.
     off: bool,
     /// The dock's leave came during the drag and was held back.
     left: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragStep {
+    /// True on the move that first crosses the 8-DIP drag threshold.
+    started: bool,
+    /// True once dragging is active (either already active or just started).
+    active: bool,
+    /// True when `off` changed on this move.
+    off_changed: bool,
+    /// Current pull-off removal state.
+    off: bool,
+}
+
+impl DockDrag {
+    fn step(&mut self, x: i32, y: i32, scale: f32, off_line: f32) -> DragStep {
+        self.last = (x, y);
+        let mut started = false;
+        if !self.dragging {
+            let moved = (x - self.start.0).abs().max((y - self.start.1).abs());
+            if (moved as f32) < 8.0 * scale {
+                return DragStep {
+                    started: false,
+                    active: false,
+                    off_changed: false,
+                    off: false,
+                };
+            }
+            self.dragging = true;
+            started = true;
+        }
+        let off = self.kind != Kind::Running && (y as f32) < off_line;
+        let off_changed = off != self.off;
+        self.off = off;
+        DragStep {
+            started,
+            active: true,
+            off_changed,
+            off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalRelease {
+    FinishDrag,
+    DeferToWindow,
+    CancelPress,
+}
+
+fn external_release_action(dragging: bool, over_dock: bool) -> ExternalRelease {
+    if dragging {
+        ExternalRelease::FinishDrag
+    } else if over_dock {
+        ExternalRelease::DeferToWindow
+    } else {
+        ExternalRelease::CancelPress
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawMouseAction {
+    Move,
+    Release,
+    Cancel,
+}
+
+fn raw_mouse_drag_action(flags: u32, swapped_buttons: bool, primary_held: bool) -> RawMouseAction {
+    let primary_up = if swapped_buttons {
+        RI_MOUSE_RIGHT_BUTTON_UP
+    } else {
+        RI_MOUSE_LEFT_BUTTON_UP
+    };
+    let secondary_down = if swapped_buttons {
+        RI_MOUSE_LEFT_BUTTON_DOWN
+    } else {
+        RI_MOUSE_RIGHT_BUTTON_DOWN
+    };
+    if (flags & secondary_down) != 0 {
+        RawMouseAction::Cancel
+    } else if (flags & primary_up) != 0 || !primary_held {
+        RawMouseAction::Release
+    } else {
+        RawMouseAction::Move
+    }
+}
+
+fn raw_key_cancels_drag(vkey: u16, flags: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    vkey == VK_ESCAPE.0 && (flags as u32 & RI_KEY_BREAK) == 0
+}
+
+fn should_leave_after_drag(held_back_leave: bool, pointer_outside_hover: bool) -> bool {
+    held_back_leave || pointer_outside_hover
+}
+
+fn defer_start_destroy(drag_active: bool) -> bool {
+    drag_active
 }
 
 /// What a launch that returned reports back to the UI thread.
@@ -755,6 +855,9 @@ struct App {
     /// thread is reading them.
     start: Option<crate::start::StartPanel>,
     closing_starts: Vec<crate::start::StartPanel>,
+    /// Start finished fading while a dock drag was in progress; destroy it
+    /// once the drag ends so foreground capture stays intact mid-drag.
+    closing_starts_deferred: bool,
     search: Option<crate::search::Panel>,
     closing_searches: Vec<crate::search::Panel>,
     search_hotkey: bool,
@@ -1132,6 +1235,7 @@ impl App {
             peek_from: None,
             start: None,
             closing_starts: Vec::new(),
+            closing_starts_deferred: false,
             search: None,
             closing_searches: Vec::new(),
             search_hotkey: false,
@@ -1930,6 +2034,29 @@ impl App {
     /// background. Hide it again if a confirmation dialog delays the close.
     fn on_close_input(&mut self, what: usize, pt: POINT) {
         use crate::shell::winkey::{ALT_F4, PRESS, RELEASE};
+        if what == RELEASE {
+            if self.dock_drag.is_some() {
+                self.on_dock_drag_external_release(pt);
+            } else if let Some((pd, ..)) = self.dock_press {
+                let over_dock = self.docks.get(pd).is_some_and(|dock| {
+                    unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) == dock.hwnd }
+                });
+                if !over_dock {
+                    self.dock_press = None;
+                    self.sync_dock_menu_open();
+                }
+            }
+        }
+        if what == PRESS
+            && let Some(d) = self.dock_drag.as_ref().map(|g| g.dock)
+        {
+            let over_dock = self.docks.get(d).is_some_and(|dock| {
+                unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) == dock.hwnd }
+            });
+            if !over_dock {
+                self.abort_dock_drag();
+            }
+        }
         // Outside presses must dismiss Start and Control Center even when
         // Windows denies focus. Exclude their toggle buttons and Start's
         // own menu. If a click in Control Center dismisses a radio menu,
@@ -3119,6 +3246,7 @@ impl App {
             || self.docks.iter().any(|d| d.hwnd == hwnd)
             || self.menu.as_ref().is_some_and(|(m, _)| m.hwnd == hwnd)
             || self.start.as_ref().is_some_and(|p| p.hwnd == hwnd)
+            || self.closing_starts.iter().any(|p| p.hwnd == hwnd)
             || self.search.as_ref().is_some_and(|p| p.hwnd == hwnd)
             || self.control.as_ref().is_some_and(|c| c.hwnd == hwnd)
             || self.hardware.as_ref().is_some_and(|h| h.hwnd == hwnd)
@@ -3447,6 +3575,7 @@ impl App {
 
     /// `ending`: with the Windows session, which does not wait.
     fn shutdown(&mut self, ending: bool) {
+        self.cancel_dock_drag();
         self.set_search_shortcut(false);
         self.search = None;
         self.closing_searches.clear();
@@ -3870,6 +3999,9 @@ impl App {
             self.displays.forget(hwnd);
         }
         if event == EVENT_SYSTEM_FOREGROUND {
+            if self.dock_drag.is_some() && !hwnd.is_invalid() && !self.is_own_window(hwnd) {
+                self.abort_dock_drag();
+            }
             self.check_fullscreen(hwnd);
             self.front_transitions(hwnd);
             self.remember_frame(hwnd);
@@ -4004,7 +4136,13 @@ impl App {
         }
         if hwnd == self.host {
             return match msg {
+                WM_INPUT => {
+                    self.on_drag_raw_input(lp);
+                    // Let DefWindowProc free the raw input buffer.
+                    None
+                }
                 WM_HOTKEY if wp.0 == search::HOTKEY && self.search_hotkey => {
+                    self.abort_dock_drag();
                     self.toggle_search();
                     done(0)
                 }
@@ -4548,8 +4686,13 @@ impl App {
                             unsafe {
                                 let _ = KillTimer(Some(self.host), TIMER_START_GONE);
                             }
-                            for p in self.closing_starts.drain(..) {
-                                p.destroy();
+                            if defer_start_destroy(self.dock_drag.is_some()) {
+                                self.closing_starts_deferred = true;
+                            } else {
+                                self.closing_starts_deferred = false;
+                                for p in self.closing_starts.drain(..) {
+                                    p.destroy();
+                                }
                             }
                         }
                         TIMER_MENU_GONE => {
@@ -5327,20 +5470,49 @@ impl App {
         Some(Outcome::Done(LRESULT(0)))
     }
 
+    /// Follows pointer movement during a dock press/drag, whether delivered by
+    /// `WM_MOUSEMOVE` inside the dock window or by raw input after the pointer
+    /// leaves the dock window over another app or a full-screen window.
+    fn follow_dock_drag(&mut self, d: usize, x: i32, y: i32) {
+        let Some((kind, key, dragging)) = self
+            .dock_drag
+            .as_ref()
+            .filter(|g| g.dock == d)
+            .map(|g| (g.kind, g.key.clone(), g.dragging))
+        else {
+            return;
+        };
+        let (hx, hy) = {
+            let dock = &self.docks[d];
+            if dragging && kind == Kind::Recent {
+                let cx = dock.item_center_x(&key).unwrap_or(x);
+                dock.drag_hover_point(cx, y)
+            } else {
+                dock.drag_hover_point(x, y)
+            }
+        };
+        let _ = self.docks[d].on_mouse_move(&self.gfx, hx, hy);
+        self.drag_dock_icon(d, x, y);
+    }
+
     /// Drag either kind of app across the whole row. A recent app only
     /// lifts, and can be pulled away vertically.
     fn drag_dock_icon(&mut self, d: usize, x: i32, pointer_y: i32) {
-        let Some(drag) = self.dock_drag.as_mut() else {
+        let (scale, off_line) = {
+            let dock = &self.docks[d];
+            (dock.scale(), dock.drag_off_line())
+        };
+        let Some((step, key, kind, y)) = self.dock_drag.as_mut().map(|drag| {
+            let step = drag.step(x, pointer_y, scale, off_line);
+            (step, drag.key.clone(), drag.kind, drag.start.1)
+        }) else {
             return;
         };
-        let y = drag.start.1;
-        if !drag.dragging {
-            let moved = (x - drag.start.0).abs().max((pointer_y - y).abs());
-            if (moved as f32) < 8.0 * self.docks[d].scale() {
-                return;
-            }
-            drag.dragging = true;
-            let _ = self.docks[d].lift(&self.gfx, &drag.key, true);
+        if !step.active {
+            return;
+        }
+        if step.started {
+            let _ = self.docks[d].lift(&self.gfx, &key, true);
             self.close_peek();
             self.close_start(false);
         }
@@ -5348,13 +5520,10 @@ impl App {
             return;
         };
         let dock = &mut self.docks[d];
-        let off_line = dock.shelf_top() - dock.icon_px() * 0.9;
-        let off = drag.kind != Kind::Running && (pointer_y as f32) < off_line;
-        if off != drag.off {
-            drag.off = off;
-            let _ = dock.set_removing(&self.gfx, off.then_some(drag.key.as_str()));
+        if step.off_changed {
+            let _ = dock.set_removing(&self.gfx, step.off.then_some(drag.key.as_str()));
         }
-        if off || drag.kind == Kind::Recent {
+        if step.off || kind == Kind::Recent {
             return;
         }
         if let Some(hit) = dock.hit(x, y)
@@ -5365,15 +5534,156 @@ impl App {
         }
     }
 
+    fn stop_drag_raw_input(&self) {
+        dock::set_drag_raw_input(None);
+        for d in &self.docks {
+            if d.is_near() {
+                d.on_raw_input();
+                if d.is_near() {
+                    d.rebind_near_raw_input();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn finish_deferred_start_close(&mut self) {
+        if self.closing_starts_deferred {
+            self.closing_starts_deferred = false;
+            for p in self.closing_starts.drain(..) {
+                p.destroy();
+            }
+        }
+    }
+
+    fn release_dock_drag_hooks(&mut self, hwnd: Option<HWND>) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+        self.stop_drag_raw_input();
+        if let Some(hwnd) = hwnd {
+            unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        self.finish_deferred_start_close();
+    }
+
+    /// Raw mouse and keyboard input registered on `self.host` while a dock
+    /// press/drag is active. Tracks pointer movement, button release and
+    /// Escape even when the non-activating dock is not on the foreground
+    /// thread and the cursor moves above it over another window.
+    fn on_drag_raw_input(&mut self, lp: LPARAM) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+        };
+        use windows::Win32::UI::Input::{
+            GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
+            RIM_TYPEMOUSE,
+        };
+        let Some(d) = self.dock_drag.as_ref().map(|g| g.dock) else {
+            return;
+        };
+        let mut raw = RAWINPUT::default();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let got = unsafe {
+            GetRawInputData(
+                HRAWINPUT(lp.0 as _),
+                RID_INPUT,
+                Some(&mut raw as *mut _ as *mut _),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if got == u32::MAX {
+            return;
+        }
+        match raw.header.dwType {
+            t if t == RIM_TYPEKEYBOARD.0 => {
+                let kb = unsafe { raw.data.keyboard };
+                if raw_key_cancels_drag(kb.VKey, kb.Flags) {
+                    self.abort_dock_drag();
+                }
+            }
+            t if t == RIM_TYPEMOUSE.0 => {
+                let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags } as u32;
+                let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+                let primary_vk = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+                let primary_held = unsafe { GetAsyncKeyState(primary_vk.0 as i32) } < 0;
+                match raw_mouse_drag_action(flags, swapped, primary_held) {
+                    RawMouseAction::Cancel => self.abort_dock_drag(),
+                    RawMouseAction::Release => {
+                        let mut screen = POINT::default();
+                        if unsafe { GetCursorPos(&mut screen) }.is_ok() {
+                            self.on_dock_drag_external_release(screen);
+                        } else if self.dock_drag.as_ref().is_some_and(|g| g.dragging) {
+                            self.end_dock_drag();
+                        } else {
+                            self.abort_dock_drag();
+                        }
+                    }
+                    RawMouseAction::Move => {
+                        let mut screen = POINT::default();
+                        if unsafe { GetCursorPos(&mut screen) }.is_ok()
+                            && let Some(dock) = self.docks.get(d)
+                        {
+                            let mut client = screen;
+                            if unsafe {
+                                windows::Win32::Graphics::Gdi::ScreenToClient(
+                                    dock.hwnd,
+                                    &mut client,
+                                )
+                            }
+                            .as_bool()
+                            {
+                                self.follow_dock_drag(d, client.x, client.y);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles a left-button release reported by raw input or the low-level
+    /// mouse hook when `dock.hwnd` may never receive `WM_LBUTTONUP` (pointer
+    /// released above the dock over a full-screen window or desktop app).
+    fn on_dock_drag_external_release(&mut self, screen: POINT) {
+        let Some((d, dragging)) = self.dock_drag.as_ref().map(|g| (g.dock, g.dragging)) else {
+            return;
+        };
+        let Some(hwnd) = self.docks.get(d).map(|dock| dock.hwnd) else {
+            self.abort_dock_drag();
+            return;
+        };
+        if dragging {
+            let mut client = screen;
+            if unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut client) }.as_bool()
+            {
+                self.follow_dock_drag(d, client.x, client.y);
+            }
+        }
+        let dragging = self.dock_drag.as_ref().is_some_and(|g| g.dragging);
+        let over_dock = unsafe { GetAncestor(WindowFromPoint(screen), GA_ROOT) } == hwnd;
+        match external_release_action(dragging, over_dock) {
+            ExternalRelease::FinishDrag => self.end_dock_drag(),
+            ExternalRelease::DeferToWindow => {}
+            ExternalRelease::CancelPress => self.abort_dock_drag(),
+        }
+    }
+
     /// The leave held back during a drag is played now so the dock tracks
     /// the next one. Never release a capture another window has taken.
     fn take_dock_drag(&mut self, dropped: bool) -> Option<DockDrag> {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
         let drag = self.dock_drag.take()?;
         self.dock_press = None;
-        let dock = self.docks.get_mut(drag.dock)?;
-        if drag.dragging {
-            if drag.left {
+        let hwnd = self.docks.get(drag.dock).map(|d| d.hwnd);
+        if let Some(dock) = self.docks.get_mut(drag.dock)
+            && drag.dragging
+        {
+            let outside = dock.is_outside_hover(drag.last.0, drag.last.1);
+            if should_leave_after_drag(drag.left, outside) {
                 let _ = dock.on_mouse_leave(&self.gfx);
             }
             if dropped && drag.off {
@@ -5383,11 +5693,7 @@ impl App {
                 let _ = dock.lift(&self.gfx, &drag.key, false);
             }
         }
-        unsafe {
-            if GetCapture() == dock.hwnd {
-                let _ = ReleaseCapture();
-            }
-        }
+        self.release_dock_drag_hooks(hwnd);
         Some(drag)
     }
 
@@ -5397,6 +5703,18 @@ impl App {
         if self.take_dock_drag(false).is_some() {
             self.sync_dock_menu_open();
         }
+    }
+
+    /// Cancels an active press/drag on Escape, capture loss, focus shift or
+    /// outside click, reverting any uncommitted reorder preview too.
+    fn abort_dock_drag(&mut self) {
+        let Some(drag) = self.take_dock_drag(false) else {
+            return;
+        };
+        if drag.order.is_some() {
+            self.refresh_dock_items();
+        }
+        self.sync_dock_menu_open();
     }
 
     fn forget_recent(&mut self, dock: usize, key: &str, dragged: bool) {
@@ -5438,6 +5756,8 @@ impl App {
                 let _ = dock.lift(&self.gfx, &drag.key, false);
             }
             self.refresh_dock_items();
+        } else if drag.off {
+            let _ = self.docks[drag.dock].lift(&self.gfx, &drag.key, false);
         } else if drag.order.is_some() {
             let order = dock_model::app_order(&dock.items);
             let pins = dock_model::ordered_pins(&dock.items, &self.pinned_source, &self.pinned);
@@ -5457,6 +5777,10 @@ impl App {
         let dock = &mut self.docks[d];
         match msg {
             WM_LBUTTONDOWN => {
+                if self.dock_drag.is_some() {
+                    self.abort_dock_drag();
+                }
+                let dock = &mut self.docks[d];
                 let hit = dock.hit(x, y);
                 let hit_is_start = hit.is_some_and(|i| dock.items[i].kind == Kind::Start);
                 self.dock_press = Some((d, x, y, hit));
@@ -5476,13 +5800,16 @@ impl App {
                         kind: item.kind,
                         order: None,
                         start: (x, y),
+                        last: (x, y),
                         dragging: false,
                         off: false,
                         left: false,
                     });
+                    let hwnd = dock.hwnd;
                     unsafe {
-                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(dock.hwnd);
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                     }
+                    dock::set_drag_raw_input(Some(self.host));
                 }
                 if self.menu.is_some() {
                     if self.start_hold && hit_is_start {
@@ -5502,17 +5829,13 @@ impl App {
                 return Some(Outcome::Done(LRESULT(0)));
             }
             WM_CAPTURECHANGED if self.dock_drag.as_ref().is_some_and(|g| g.dock == d) => {
-                if self.take_dock_drag(false).is_some_and(|g| g.order.is_some()) {
-                    self.refresh_dock_items();
-                }
-                self.sync_dock_menu_open();
+                self.abort_dock_drag();
                 return Some(Outcome::Done(LRESULT(0)));
             }
             WM_MOUSEMOVE if self.dock_drag.as_ref().is_some_and(|g| g.dock == d) => {
                 // Pulled above the dock, it stays as if pointed at (its
                 // label shows over the magnified icon).
-                let _ = dock.on_mouse_move(&self.gfx, x, y.max(dock.shelf_top() as i32));
-                self.drag_dock_icon(d, x, y);
+                self.follow_dock_drag(d, x, y);
             }
             WM_MOUSEMOVE => {
                 if let Err(e) = dock.on_mouse_move(&self.gfx, x, y) {
@@ -5574,18 +5897,24 @@ impl App {
             }
             WM_LBUTTONUP => {
                 // A drag ends here: its order kept, no click.
-                if self.dock_drag.as_ref().is_some_and(|g| g.dragging) {
+                if let Some(drag_dock) =
+                    self.dock_drag.as_ref().filter(|g| g.dragging).map(|g| g.dock)
+                {
+                    if drag_dock == d {
+                        self.follow_dock_drag(d, x, y);
+                    }
                     self.end_dock_drag();
                     return Some(Outcome::Done(LRESULT(0)));
                 }
                 let mut drag_matched = true;
                 if let Some(press) = self.dock_drag.take() {
-                    if dock.hit(x, y).is_none_or(|i| dock.items[i].key != press.key) {
+                    if press.dock != d
+                        || dock.hit(x, y).is_none_or(|i| dock.items[i].key != press.key)
+                    {
                         drag_matched = false;
                     }
-                    unsafe {
-                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-                    }
+                    let hwnd = self.docks.get(press.dock).map(|dk| dk.hwnd);
+                    self.release_dock_drag_hooks(hwnd);
                 }
                 // A click must end on the same item near the press point.
                 // Moving a recent app beyond the drag threshold cancels the
@@ -7072,6 +7401,7 @@ impl App {
         }
         match step {
             SW_OPEN | SW_OPEN_BACK if self.switcher.is_none() && self.pending_switch.is_none() => {
+                self.abort_dock_drag();
                 // Still flying to the last one chosen: it comes forward now.
                 self.land_switch();
                 let Some(style) = self.switch_style() else {
@@ -7924,6 +8254,7 @@ impl App {
         placement: crate::menu::Placement,
         context: MenuContext,
     ) {
+        self.abort_dock_drag();
         self.dock_menu_opening = match &context {
             MenuContext::DockItem(d, ..) => Some(*d),
             _ => None,
@@ -8059,6 +8390,7 @@ impl App {
     /// bar's Start), or closes it if open. `from`: the dock's Start
     /// button, kept up meanwhile.
     fn open_start(&mut self, from: Option<(usize, usize)>, anchor: POINT, below: bool) {
+        self.abort_dock_drag();
         let search_previous = self.search.as_ref().map(|p| p.previous);
         self.close_search(false);
         if self.start.is_some() {
@@ -8291,6 +8623,7 @@ impl App {
         }
         match p.begin_close(&self.gfx) {
             Ok(()) => {
+                self.closing_starts_deferred = false;
                 self.closing_starts.push(p);
                 unsafe {
                     SetTimer(
@@ -8550,6 +8883,7 @@ impl App {
 
     /// Opens the Control Center under bar `bar`'s `zone` icon.
     fn open_control(&mut self, bar: usize, zone: Zone) {
+        self.abort_dock_drag();
         if self.control.is_some() {
             return;
         }
@@ -11044,5 +11378,152 @@ mod tests {
         }
         assert_eq!(data.memory.top_processes[0].share, 0.0);
         assert_eq!(data.memory.top_processes[0].value_label, "0 B");
+    }
+
+    #[test]
+    fn dock_drag_step_tracks_recent_pull_above_dock_and_return() {
+        use super::{DockDrag, DragStep, Kind};
+
+        let mut drag = DockDrag {
+            dock: 0,
+            key: "recent:app-a".into(),
+            kind: Kind::Recent,
+            order: None,
+            start: (600, 100),
+            last: (600, 100),
+            dragging: false,
+            off: false,
+            left: false,
+        };
+        let off_line = 28.0;
+
+        // Movement below the 8-DIP threshold (at 1.25x = 10 px) does not start a drag.
+        assert_eq!(
+            drag.step(600, 92, 1.25, off_line),
+            DragStep {
+                started: false,
+                active: false,
+                off_changed: false,
+                off: false,
+            }
+        );
+        assert!(!drag.dragging);
+        assert_eq!(drag.last, (600, 92));
+
+        // Crossing 8 DIPs starts dragging while still below the remove line.
+        assert_eq!(
+            drag.step(600, 80, 1.25, off_line),
+            DragStep {
+                started: true,
+                active: true,
+                off_changed: false,
+                off: false,
+            }
+        );
+        assert!(drag.dragging);
+        assert!(!drag.off);
+
+        // Pulling above the dock window (negative client Y, over a full-screen window)
+        // crosses the remove threshold and records the outside position.
+        assert_eq!(
+            drag.step(620, -140, 1.25, off_line),
+            DragStep {
+                started: false,
+                active: true,
+                off_changed: true,
+                off: true,
+            }
+        );
+        assert!(drag.off);
+        assert_eq!(drag.last, (620, -140));
+
+        // Pulling back onto the dock clears removal without restarting drag.
+        assert_eq!(
+            drag.step(600, 95, 1.25, off_line),
+            DragStep {
+                started: false,
+                active: true,
+                off_changed: true,
+                off: false,
+            }
+        );
+        assert!(!drag.off);
+
+        // Running apps never mark themselves for removal even above the dock.
+        let mut running = DockDrag {
+            dock: 0,
+            key: "run:app-b".into(),
+            kind: Kind::Running,
+            order: None,
+            start: (500, 100),
+            last: (500, 100),
+            dragging: false,
+            off: false,
+            left: false,
+        };
+        let step = running.step(500, -140, 1.25, off_line);
+        assert!(step.started && step.active);
+        assert!(!step.off && !step.off_changed);
+    }
+
+    #[test]
+    fn external_release_finishes_drag_or_cancels_outside_press_without_breaking_clicks() {
+        use super::{ExternalRelease, external_release_action};
+
+        // Active drag released above the dock over a full-screen window must finish.
+        assert_eq!(external_release_action(true, false), ExternalRelease::FinishDrag);
+        // Active drag released over the dock finishes too.
+        assert_eq!(external_release_action(true, true), ExternalRelease::FinishDrag);
+        // Normal click released over the dock defers to WM_LBUTTONUP.
+        assert_eq!(external_release_action(false, true), ExternalRelease::DeferToWindow);
+        // Press released outside the dock without reaching drag threshold cancels cleanly.
+        assert_eq!(external_release_action(false, false), ExternalRelease::CancelPress);
+    }
+
+    #[test]
+    fn raw_input_drag_actions_handle_release_cancel_swapped_buttons_and_escape() {
+        use super::{
+            RI_KEY_BREAK, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+            RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RawMouseAction,
+            defer_start_destroy, raw_key_cancels_drag, raw_mouse_drag_action,
+            should_leave_after_drag,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+
+        // Normal (non-swapped) mouse buttons.
+        assert_eq!(raw_mouse_drag_action(0, false, true), RawMouseAction::Move);
+        assert_eq!(
+            raw_mouse_drag_action(RI_MOUSE_LEFT_BUTTON_UP, false, true),
+            RawMouseAction::Release
+        );
+        assert_eq!(raw_mouse_drag_action(0, false, false), RawMouseAction::Release);
+        assert_eq!(
+            raw_mouse_drag_action(RI_MOUSE_RIGHT_BUTTON_DOWN, false, true),
+            RawMouseAction::Cancel
+        );
+
+        // Left-handed (swapped) mouse buttons.
+        assert_eq!(
+            raw_mouse_drag_action(RI_MOUSE_RIGHT_BUTTON_UP, true, true),
+            RawMouseAction::Release
+        );
+        assert_eq!(
+            raw_mouse_drag_action(RI_MOUSE_LEFT_BUTTON_DOWN, true, true),
+            RawMouseAction::Cancel
+        );
+
+        // Escape press cancels drag; key release and other keys do not.
+        assert!(raw_key_cancels_drag(VK_ESCAPE.0, 0));
+        assert!(!raw_key_cancels_drag(VK_ESCAPE.0, RI_KEY_BREAK as u16));
+        assert!(!raw_key_cancels_drag(VK_RETURN.0, 0));
+
+        // Leave plays after drag if WM_MOUSELEAVE arrived or pointer ended outside hover.
+        assert!(should_leave_after_drag(true, false));
+        assert!(should_leave_after_drag(false, true));
+        assert!(!should_leave_after_drag(false, false));
+
+        // Closing Start waits for an active dock drag to finish before DestroyWindow.
+        assert!(defer_start_destroy(true));
+        assert!(!defer_start_destroy(false));
     }
 }

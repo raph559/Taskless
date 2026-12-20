@@ -38,6 +38,66 @@ use windows::core::*;
 
 pub type IconCache = HashMap<String, Option<IconImage>>;
 
+thread_local! {
+    /// True while a dock drag owns the process-wide raw mouse and keyboard
+    /// input sink. Hidden-dock hint tracking defers its own registration until
+    /// the drag ends so neither overwrites the other.
+    static DRAG_RAW_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts or stops the raw mouse and keyboard input sink used during a dock
+/// icon drag so pointer moves, releases and Escape still arrive when the
+/// pointer leaves the non-activating dock window over another app or a
+/// borderless full-screen window.
+pub fn set_drag_raw_input(target: Option<HWND>) {
+    match target {
+        Some(hwnd) => {
+            DRAG_RAW_INPUT.with(|d| d.set(true));
+            let devices = [
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                },
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x06,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                },
+            ];
+            unsafe {
+                if let Err(e) = RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) {
+                    crate::log!("dock: no drag raw input ({e})");
+                }
+            }
+        }
+        None => {
+            if !DRAG_RAW_INPUT.with(|d| d.replace(false)) {
+                return;
+            }
+            let devices = [
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02,
+                    dwFlags: RIDEV_REMOVE,
+                    hwndTarget: HWND::default(),
+                },
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x06,
+                    dwFlags: RIDEV_REMOVE,
+                    hwndTarget: HWND::default(),
+                },
+            ];
+            unsafe {
+                let _ = RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32);
+            }
+        }
+    }
+}
+
 /// How far the shelf's shadow reaches (DIPs).
 const SHADOW_SPREAD: f32 = 10.0;
 pub const TIMER_SHRINK: usize = 20;
@@ -628,6 +688,9 @@ impl Dock {
             self.leave_near();
             self.show_hint()?;
             if !self.menu_open {
+                if let Some(key) = self.removing.take() {
+                    let _ = self.lift(gfx, &key, false);
+                }
                 self.slide_stage(gfx, true)?;
                 self.pause_refraction();
                 self.label.frame.SetOpacity(0.0)?;
@@ -756,12 +819,17 @@ impl Dock {
                 (a * 235.0) as u8,
             )))?;
         }
+        if reconcile_removing_on_items(&mut self.removing, &items) {
+            self.label.frame.SetOpacity(0.0)?;
+        }
         if self
             .hovered
             .is_some_and(|h| items.get(h).map(|i| &i.key) != self.items.get(h).map(|i| &i.key))
         {
             self.hovered = None;
-            self.label.frame.SetOpacity(0.0)?;
+            if self.removing.is_none() {
+                self.label.frame.SetOpacity(0.0)?;
+            }
         }
         self.items = items;
         if layout_changed {
@@ -1450,15 +1518,7 @@ impl Dock {
         hint.StartAnimation(h!("Opacity"), &fade)
     }
 
-    /// The pointer came near the hint: brighten it, drop the approach zone
-    /// from the region (so clicks there reach the window below) and listen
-    /// to raw mouse input, which comes from anywhere, to see it go.
-    fn enter_near(&self) {
-        if self.near.replace(true) {
-            return;
-        }
-        let (n, inputs) = self.approaches.get();
-        self.approaches.set((n + 1, inputs));
+    fn register_near_raw_input(&self) {
         let device = RAWINPUTDEVICE {
             usUsagePage: 0x01,
             usUsage: 0x02,
@@ -1470,7 +1530,32 @@ impl Dock {
                 crate::log!("dock: no raw mouse input ({e})");
             }
         }
+    }
+
+    /// The pointer came near the hint: brighten it, drop the approach zone
+    /// from the region (so clicks there reach the window below) and listen
+    /// to raw mouse input, which comes from anywhere, to see it go.
+    fn enter_near(&self) {
+        if self.near.replace(true) {
+            return;
+        }
+        let (n, inputs) = self.approaches.get();
+        self.approaches.set((n + 1, inputs));
+        if !DRAG_RAW_INPUT.with(|d| d.get()) {
+            self.register_near_raw_input();
+        }
         let _ = self.show_hint();
+    }
+
+    pub fn is_near(&self) -> bool {
+        self.near.get()
+    }
+
+    /// Restores hint approach raw mouse input after a dock drag finishes.
+    pub fn rebind_near_raw_input(&self) {
+        if self.near.get() && !DRAG_RAW_INPUT.with(|d| d.get()) {
+            self.register_near_raw_input();
+        }
     }
 
     pub fn approach_counts(&self) -> (u64, u64) {
@@ -1482,14 +1567,16 @@ impl Dock {
         if !self.near.replace(false) {
             return;
         }
-        let device = RAWINPUTDEVICE {
-            usUsagePage: 0x01,
-            usUsage: 0x02,
-            dwFlags: RIDEV_REMOVE,
-            hwndTarget: HWND::default(),
-        };
-        unsafe {
-            let _ = RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32);
+        if !DRAG_RAW_INPUT.with(|d| d.get()) {
+            let device = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            };
+            unsafe {
+                let _ = RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32);
+            }
         }
         let _ = self.show_hint();
     }
@@ -1566,10 +1653,7 @@ impl Dock {
             }
         }
         let reach = self.reach();
-        let outside = yf < self.pill_top - self.icon * self.amount - 4.0
-            || xf < self.pill.0 - reach
-            || xf > self.pill.1 + reach;
-        if outside {
+        if is_outside_hover(self.pill, self.pill_top, self.icon, self.amount, reach, x, y) {
             return self.on_mouse_leave(gfx);
         }
         let entering = !self.hover;
@@ -1751,6 +1835,9 @@ impl Dock {
                 self.resume_refraction(gfx);
                 self.update_region(self.hover);
             } else {
+                if let Some(key) = self.removing.take() {
+                    let _ = self.lift(gfx, &key, false);
+                }
                 self.hover = false;
                 self.hovered = None;
                 let _ = self.fade_amount(gfx, 0.0, LEAVE_MS);
@@ -2426,13 +2513,29 @@ impl Dock {
         self.label.frame.SetOpacity(0.0)
     }
 
-    /// Where the shelf's top is and an icon's size (window pixels).
-    pub fn shelf_top(&self) -> f32 {
-        self.pill_top
+    /// Y threshold (window pixels) above which a dragged pin or recent app is
+    /// marked for removal on drop.
+    pub fn drag_off_line(&self) -> f32 {
+        drag_off_threshold(self.pill_top, self.icon)
     }
 
-    pub fn icon_px(&self) -> f32 {
-        self.icon
+    /// Whether a client-space pointer position lies outside the dock's hover
+    /// region (used when a drag ends or cancels while the pointer is away).
+    pub fn is_outside_hover(&self, x: i32, y: i32) -> bool {
+        is_outside_hover(self.pill, self.pill_top, self.icon, self.amount, self.reach(), x, y)
+    }
+
+    /// Clamps drag coordinates into the shelf so pulling diagonally above or
+    /// past the dock's ends keeps magnification and the removal label intact.
+    pub fn drag_hover_point(&self, x: i32, y: i32) -> (i32, i32) {
+        drag_hover_point(self.pill, self.pill_top, x, y)
+    }
+
+    /// Horizontal centre of `key`'s rest slot in window pixels.
+    pub fn item_center_x(&self, key: &str) -> Option<i32> {
+        let i = self.items.iter().position(|it| it.key == key)?;
+        let &(l, r) = self.slots.get(i)?;
+        Some(((l + r) / 2.0).round() as i32)
     }
 
     /// Debug builds: shows the hover state with the pointer over an item,
@@ -2600,6 +2703,44 @@ fn out_of_sight(hidden: bool, fullscreen: bool, menu_open: bool) -> bool {
     if fullscreen { !menu_open } else { hidden }
 }
 
+fn drag_off_threshold(pill_top: f32, icon: f32) -> f32 {
+    pill_top - icon * 0.9
+}
+
+fn is_outside_hover(
+    pill: (f32, f32),
+    pill_top: f32,
+    icon: f32,
+    amount: f32,
+    reach: f32,
+    x: i32,
+    y: i32,
+) -> bool {
+    let (xf, yf) = (x as f32, y as f32);
+    yf < pill_top - icon * amount - 4.0 || xf < pill.0 - reach || xf > pill.1 + reach
+}
+
+fn drag_hover_point(pill: (f32, f32), pill_top: f32, x: i32, y: i32) -> (i32, i32) {
+    let hx = if pill.1 > pill.0 {
+        x.clamp(pill.0.ceil() as i32, pill.1.floor() as i32)
+    } else {
+        x
+    };
+    (hx, y.max(pill_top as i32))
+}
+
+fn reconcile_removing_on_items(removing: &mut Option<String>, items: &[Item]) -> bool {
+    if removing
+        .as_ref()
+        .is_some_and(|k| !items.iter().any(|i| &i.key == k))
+    {
+        *removing = None;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2625,5 +2766,55 @@ mod tests {
         assert!(!out_of_sight(hidden, true, true));
         assert!(out_of_sight(hidden, true, false));
         assert!(out_of_sight(hidden, false, false));
+    }
+
+    #[test]
+    fn drag_hover_point_clamps_diagonals_into_shelf_bounds() {
+        let pill = (400.0, 900.0);
+        let pill_top = 82.0;
+        // Pulled straight above the dock window (y < 0).
+        assert_eq!(drag_hover_point(pill, pill_top, 650, -140), (650, 82));
+        // Pulled diagonally past the right and left ends.
+        assert_eq!(drag_hover_point(pill, pill_top, 1200, -60), (900, 82));
+        assert_eq!(drag_hover_point(pill, pill_top, 100, 10), (400, 82));
+        // Inside the shelf remains untouched.
+        assert_eq!(drag_hover_point(pill, pill_top, 520, 110), (520, 110));
+    }
+
+    #[test]
+    fn outside_hover_detects_pointer_pulled_above_dock_or_past_ends() {
+        let (pill, pill_top, icon, amount, reach) = ((400.0, 900.0), 82.0, 60.0, 0.45, 48.0);
+        // Inside the shelf.
+        assert!(!is_outside_hover(pill, pill_top, icon, amount, reach, 650, 100));
+        // Pulled past the remove threshold (and above the dock window).
+        let off_y = (drag_off_threshold(pill_top, icon) - 1.0) as i32;
+        assert!(is_outside_hover(pill, pill_top, icon, amount, reach, 650, off_y));
+        assert!(is_outside_hover(pill, pill_top, icon, amount, reach, 650, -120));
+        // Past horizontal reach.
+        assert!(is_outside_hover(pill, pill_top, icon, amount, reach, 340, 100));
+        assert!(is_outside_hover(pill, pill_top, icon, amount, reach, 960, 100));
+    }
+
+    #[test]
+    fn reconcile_removing_clears_only_when_item_disappears() {
+        let item = |kind, key: &str| Item {
+            kind,
+            pin: None,
+            key: key.into(),
+            app: None,
+            windows: Vec::new(),
+            active: false,
+        };
+        let items = vec![
+            item(Kind::Start, "start"),
+            item(Kind::Recent, "recent:app-a"),
+        ];
+        let mut removing = Some("recent:app-a".to_string());
+        assert!(!reconcile_removing_on_items(&mut removing, &items));
+        assert_eq!(removing.as_deref(), Some("recent:app-a"));
+
+        let reduced = vec![item(Kind::Start, "start")];
+        assert!(reconcile_removing_on_items(&mut removing, &reduced));
+        assert!(removing.is_none());
     }
 }
